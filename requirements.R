@@ -4,10 +4,11 @@
 # Run with: Rscript requirements.R   (or source("requirements.R") from R)
 #
 # CRAN packages are installed only if missing. Bioconductor packages go through
-# BiocManager. GOfan is installed from GitHub.
+# BiocManager.
 #
-# Runtime packages are needed to run the app. Build-only packages (data.table) are only used by preprocess.R, which writes the Parquet files
-# in data/ that the app reads.
+# Runtime packages are needed to run the app. Build-only packages (data.table,
+# GO.db, org.Hs.eg.db, fgsea, BiocParallel) are only used by preprocess.R, which
+# writes the Parquet files in data/ that the app reads.
 
 cran_pkgs <- c(
   "bslib",
@@ -19,14 +20,16 @@ cran_pkgs <- c(
   "effsize",
   "arrow",
   "plotly",
-  "remotes",
+  "scales",
   "digest",  # checksums in get_data.R
   "data.table"  # build-only (preprocess.R)
 )
 
-bioc_pkgs <- c(
+bioc_pkgs <- c(  # build-only (preprocess.R)
   "GO.db",
-  "org.Hs.eg.db"
+  "org.Hs.eg.db",
+  "fgsea",
+  "BiocParallel"
 )
 
 options(repos = c(CRAN = "https://cloud.r-project.org"))
@@ -45,11 +48,7 @@ if (length(missing_bioc) > 0) {
   BiocManager::install(missing_bioc, ask = FALSE, update = FALSE)
 }
 
-if (!requireNamespace("GOfan", quietly = TRUE)) {
-  BiocManager::install("jianhong/GOfan", ask = FALSE, update = FALSE)
-}
-
-still_missing <- c(cran_pkgs, bioc_pkgs, "GOfan")
+still_missing <- c(cran_pkgs, bioc_pkgs)
 still_missing <- still_missing[!vapply(still_missing, requireNamespace, logical(1), quietly = TRUE)]
 if (length(still_missing) > 0) {
   stop("Failed to install: ", paste(still_missing, collapse = ", "))

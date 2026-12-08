@@ -23,6 +23,12 @@
 # Below -0.5 = essential (dependency). Above 0 = growth benefit.
 # Cohen's d is computed as (altered - WT) / pooled SD, so a positive d means
 # WT lines are more dependent (lower scores) than altered lines.
+#
+# Gene ranking ("Rank genes by" in the sidebar): either the dependency score
+# (mean CRISPR effect in the cohort) or cancer-type specificity (Cohen's d of
+# the lineage vs all other lineages, negative = lineage more dependent). The
+# GO Hierarchy tab reads ORA and GSEA results precomputed for both rankings,
+# GO BP and CC (see preprocess.R). No Bioconductor package is needed at runtime.
 # =============================================================================
 
 library(shiny)
@@ -48,8 +54,27 @@ COL_NEUTRAL <- "#9aa0a6"
 COL_GROWTH <- "#6f9fd8"
 COL_BG <- "#15171c"
 COL_FG <- "#e4e2dd"
+COL_GOLD <- "#c9a86a"
+COL_CELL_DEATH <- "#f0a030"
 
 DATA_DIR <- "data"
+
+# How genes are ranked in the Gene Rankings, Dependency Plot and GO Hierarchy
+# tabs. Lower is "more" in both: a more negative mean CRISPR score means a
+# stronger dependency, a more negative Cohen's d means the lineage depends on
+# the gene more than other lineages do. Specificity needs a single lineage.
+RANK_CHOICES <- c(
+  "Dependency score (mean CRISPR effect)" = "dependency",
+  "Cancer-type specificity (d vs other lineages)" = "specificity"
+)
+DEFAULT_RANK <- "dependency"
+MSG_SPECIFICITY_ALL <- paste(
+  "Cancer-type specificity compares one lineage against all others.",
+  "Choose a cancer type in the sidebar, or rank by dependency score."
+)
+
+GO_ONTOLOGIES <- c("Biological Process" = "BP", "Cellular Component" = "CC")
+CELL_DEATH_ROOT <- "GO:0008219"
 
 # Cell death gene panel for the Dependency Plot tab. Roles follow the project
 # figure: death suppressors, executioners, and growth suppressors / other.
@@ -92,15 +117,25 @@ open_data <- function(dir = DATA_DIR) {
     }
     p
   }
-  crispr <- open_dataset(path("crispr.parquet"))
+  effects <- read_parquet(path("lineage_effects.parquet"))
+  # Coordinates rounded to 3 decimals: plenty for the screen, and it roughly
+  # halves the graph payload sent to the browser.
+  go_terms <- read_parquet(path("go_terms.parquet")) %>% mutate(x = round(x, 3), y = round(y, 3))
+  go_edges <- read_parquet(path("go_edges.parquet"))
   list(
-    crispr = crispr,
+    crispr = open_dataset(path("crispr.parquet")),
     cn = open_dataset(path("copy_number.parquet")),
     mut = open_dataset(path("mutations.parquet")),
+    gene_go = open_dataset(path("gene_go.parquet")),
     meta = read_parquet(path("meta.parquet")),
-    effects = read_parquet(path("lineage_effects.parquet")),
-    go = read_parquet(path("go_enrichment.parquet")),
-    genes = sort(unique(read_parquet(path("lineage_effects.parquet"), col_select = "gene_name")$gene_name))
+    effects = effects,
+    pan = read_parquet(path("pan_effects.parquet")),
+    go_ora = read_parquet(path("go_ora.parquet")),
+    go_gsea = read_parquet(path("go_gsea.parquet")),
+    # Per-ontology hierarchy, split once so each session reuses it.
+    go_terms = split(go_terms, go_terms$ontology),
+    go_edges = split(go_edges, go_edges$ontology),
+    genes = sort(unique(effects$gene_name))
   )
 }
 
@@ -187,6 +222,11 @@ ui <- page_sidebar(
       )
     ),
     checkboxInput("overlay", "Split by WT vs Altered", value = TRUE),
+    radioButtons("rank_by", "Rank genes by", choices = RANK_CHOICES, selected = DEFAULT_RANK),
+    tags$p(
+      class = "small text-muted",
+      "Used by the Gene Rankings, Dependency Plot and GO Hierarchy tabs."
+    ),
     actionButton("reset", "Reset to defaults", class = "btn-outline-secondary w-100"),
     tags$hr(),
     tags$small(
@@ -227,6 +267,19 @@ ui <- page_sidebar(
     ),
 
     nav_panel(
+      "Gene Rankings",
+      tags$p(
+        class = "small text-muted",
+        "Every screened gene in the selected cancer type, ranked by the sidebar's",
+        "\"Rank genes by\" setting (most dependent first). Click a row to make it the selected gene."
+      ),
+      sliderInput("rank_label_n", "Label the top genes", min = 0, max = 50, value = 15, step = 5),
+      withSpinner(plotOutput("rank_plot", height = "420px"), color = "#c9a86a"),
+      downloadButton("dl_rank_csv", "Download CSV", class = "btn-sm my-2"),
+      withSpinner(DTOutput("rank_table"), color = "#c9a86a")
+    ),
+
+    nav_panel(
       "Dependency Plot",
       checkboxGroupInput(
         "dep_roles", "Gene groups",
@@ -240,31 +293,74 @@ ui <- page_sidebar(
       tags$p(
         class = "small text-muted",
         "Ticking a group selects its genes and keeps any extra genes you added.",
-        "Significance is corrected across the genes shown."
+        "Significance is corrected across the genes shown. The sidebar's \"Rank genes by\"",
+        "switches between Cohen's d (specificity) and the mean CRISPR score (dependency)."
       ),
       downloadButton("dl_dep_png", "Download PNG", class = "btn-sm mb-2"),
       withSpinner(plotOutput("dep_plot", height = "auto"), color = "#c9a86a")
     ),
 
     nav_panel(
-      "Cell Death GO",
-      radioButtons(
-        "go_backend", NULL,
-        choices = c("Static (ggplot2)" = "ggplot2", "Interactive (plotly)" = "plotly"),
-        inline = TRUE
-      ),
-      conditionalPanel(
-        condition = "input.go_backend === 'ggplot2'",
-        withSpinner(plotOutput("go_plot_static", height = "640px"), color = "#c9a86a")
-      ),
-      conditionalPanel(
-        condition = "input.go_backend === 'plotly'",
-        withSpinner(plotly::plotlyOutput("go_plot_interactive", height = "640px"), color = "#c9a86a")
-      ),
-      tags$p(
-        class = "small text-muted mt-2",
-        "GO Biological Process terms under cell death (GO:0008219) enriched among genes this lineage",
-        "depends on more than other lineages (Cohen's d <= -0.5, q < 0.05). Colour is -log10 adjusted p."
+      "GO Hierarchy",
+      layout_columns(
+        col_widths = c(3, 9),
+        tags$div(
+          radioButtons("go_onto", "Ontology", choices = GO_ONTOLOGIES, selected = "BP"),
+          radioButtons(
+            "go_method", "Enrichment test",
+            choices = c("Over-representation (Fisher's exact)" = "ora", "GSEA (fgsea)" = "gsea"),
+            selected = "ora"
+          ),
+          conditionalPanel(
+            condition = "input.go_method === 'gsea'",
+            radioButtons(
+              "go_dir", "GSEA direction",
+              choices = c("Toward dependent genes (NES < 0)" = "neg",
+                          "Toward non-dependent genes (NES > 0)" = "pos",
+                          "Both" = "both"),
+              selected = "neg"
+            )
+          ),
+          selectInput("go_p", "Adjusted p cutoff", choices = c(0.001, 0.01, 0.05, 0.1, 0.25), selected = 0.05),
+          selectInput(
+            "go_order", "Rank terms by",
+            choices = c("Adjusted p-value" = "p", "Effect (fold enrichment or |NES|)" = "effect",
+                        "Number of genes" = "hits")
+          ),
+          sliderInput("go_max", "Maximum highlighted terms", min = 10, max = 500, value = 100, step = 10),
+          conditionalPanel(
+            condition = "input.go_onto === 'BP'",
+            checkboxInput("go_death", "Only cell-death subtree (GO:0008219)", value = FALSE)
+          ),
+          checkboxInput("go_gene", "Mark terms annotated to the selected gene", value = FALSE),
+          textInput("go_search", "Find a term (name or GO ID)", placeholder = "e.g. apoptotic or GO:0006915"),
+          checkboxInput("go_paths", "Draw paths to the root", value = TRUE),
+          checkboxInput("go_labels", "Label the top 20 terms", value = TRUE)
+        ),
+        tags$div(
+          uiOutput("go_summary"),
+          navset_underline(
+            id = "go_view",
+            nav_panel(
+              "Hierarchy",
+              withSpinner(plotly::plotlyOutput("go_graph", height = "720px"), color = "#c9a86a"),
+              tags$p(
+                class = "small text-muted mt-1",
+                "The whole ontology (is_a and part_of) laid out radially: the root is in the centre and",
+                "each ring is one level deeper. Gray points are all GO terms; the cell-death subtree is",
+                "tinted orange. Coloured points are the enriched terms for the current settings, sized by",
+                "gene count, with an orange ring if they sit under cell death. Lines show their paths to the root.",
+                "Scroll to zoom, drag to pan, click a point for details."
+              ),
+              uiOutput("go_term_detail")
+            ),
+            nav_panel(
+              "Enrichment table",
+              downloadButton("dl_go_csv", "Download CSV", class = "btn-sm my-2"),
+              withSpinner(DTOutput("go_table"), color = "#c9a86a")
+            )
+          )
+        )
       )
     )
   )
@@ -526,7 +622,99 @@ server <- function(input, output, session) {
     )
   })
 
-  # -- Tab 5: dependency plot (cell death panel, lineage vs all others) ---------
+  # -- Gene rankings -------------------------------------------------------------
+
+  # Every gene in the cohort with its dependency score and (per lineage) its
+  # specificity, ordered by the sidebar's ranking. Lower ranks first in both.
+  ranking_df <- reactive({
+    cancer <- req(input$cancer)
+    metric <- req(input$rank_by)
+    if (cancer == ALL_CANCER) {
+      validate(need(metric == "dependency", MSG_SPECIFICITY_ALL))
+      df <- DATA$pan %>%
+        transmute(gene_name, n, mean_effect, median_effect, frac_dependent,
+                  cohen_d = NA_real_, q = NA_real_)
+    } else {
+      df <- DATA$effects %>%
+        filter(lineage == cancer) %>%
+        transmute(gene_name, n = n_lineage, mean_effect, median_effect, frac_dependent, cohen_d, q)
+    }
+    validate(need(nrow(df) > 0, "No genes for this cancer type (lineages need at least 5 cell lines)."))
+    df$score <- if (metric == "dependency") df$mean_effect else df$cohen_d
+    df %>% arrange(score) %>% mutate(rank = row_number())
+  })
+
+  rank_table_df <- reactive({
+    df <- ranking_df()
+    out <- tibble(
+      Rank = df$rank,
+      Gene = df$gene_name,
+      `Mean effect` = round(df$mean_effect, 3),
+      `Median effect` = round(df$median_effect, 3),
+      `% lines dependent` = round(100 * df$frac_dependent, 1),
+      `Cohen's d` = round(df$cohen_d, 3),
+      q = signif(df$q, 3),
+      `Cell lines` = df$n
+    )
+    if (input$cancer == ALL_CANCER) out <- select(out, -`Cohen's d`, -q)
+    out
+  })
+
+  output$rank_plot <- renderPlot({
+    df <- ranking_df()
+    metric <- input$rank_by
+    top <- head(df, input$rank_label_n)
+    sel <- df[df$gene_name %in% input$gene, ]
+    y_lab <- if (metric == "dependency") "Mean CRISPR gene effect" else "Cohen's d vs other lineages"
+    p <- ggplot(df, aes(x = rank, y = score)) +
+      geom_hline(yintercept = if (metric == "dependency") c(ESSENTIAL_CUT, 0) else 0,
+                 linetype = "dashed", colour = "#5b6470") +
+      geom_point(colour = COL_NEUTRAL, size = 0.6, alpha = 0.6) +
+      geom_point(data = top, colour = COL_ESSENTIAL, size = 1.8)
+    if (nrow(top) > 0) {
+      p <- p + geom_text(data = top, aes(label = gene_name), colour = COL_FG, size = 3.2,
+                         hjust = -0.15, check_overlap = TRUE)
+    }
+    if (nrow(sel) > 0) {
+      p <- p +
+        geom_point(data = sel, colour = COL_GOLD, size = 3.5) +
+        geom_label(data = sel, aes(label = sprintf("%s (#%d)", gene_name, rank)),
+                   fill = COL_BG, colour = COL_GOLD, size = 3.5, vjust = -0.6)
+    }
+    p +
+      scale_x_continuous(labels = scales::label_comma()) +
+      labs(
+        title = paste("Gene ranking:", cohort_label()),
+        subtitle = sprintf("%s genes ranked by %s (most dependent on the left)",
+                           format(nrow(df), big.mark = ","), tolower(names(RANK_CHOICES)[RANK_CHOICES == metric])),
+        x = "Rank", y = y_lab
+      ) +
+      theme_academic()
+  }, bg = COL_BG)
+
+  output$rank_table <- renderDT({
+    datatable(
+      rank_table_df(),
+      rownames = FALSE,
+      selection = "single",
+      filter = "top",
+      options = list(pageLength = 15, scrollX = TRUE)
+    )
+  })
+
+  # Clicking a row selects that gene in the sidebar. Row indices refer to the
+  # unsorted data, so they hold under DT's sorting and filtering.
+  observeEvent(input$rank_table_rows_selected, {
+    g <- rank_table_df()$Gene[input$rank_table_rows_selected]
+    if (length(g) == 1) updateSelectizeInput(session, "gene", selected = g)
+  })
+
+  output$dl_rank_csv <- downloadHandler(
+    filename = function() paste0(input$cancer, "_gene_ranking_", input$rank_by, ".csv"),
+    content = function(file) write.csv(rank_table_df(), file, row.names = FALSE)
+  )
+
+  # -- Dependency plot (cell death panel, lineage vs all others) ----------------
 
   # Gene picker. Fill the choices once; ticking role groups rewrites the
   # selection as (extra genes the user added) + (genes of the ticked groups).
@@ -550,25 +738,34 @@ server <- function(input, output, session) {
   # with Benjamini-Hochberg correction across the genes shown, the same family
   # of tests the plot shows. Scores are read from the crispr Parquet file for the
   # selected genes only.
+  # With "dependency" ranking the plot shows each gene's mean CRISPR score in the
+  # lineage (or across all lines for All Cancer Types); the outline still marks
+  # the lineage-vs-others Wilcoxon test.
   panel_effects <- reactive({
     cancer <- req(input$cancer)
-    validate(need(
-      cancer != ALL_CANCER,
-      "Choose a cancer type in the sidebar. This plot compares one lineage against all other lineages."
-    ))
+    metric <- req(input$rank_by)
+    all_types <- cancer == ALL_CANCER
+    if (all_types) validate(need(metric == "dependency", MSG_SPECIFICITY_ALL))
     genes <- req(input$dep_genes)
     pc <- DATA$crispr %>%
       filter(gene_name %in% !!genes) %>%
       select(depmap_id, gene_name, dependency) %>%
       collect() %>%
-      inner_join(select(DATA$meta, depmap_id, lineage), by = "depmap_id") %>%
-      filter(!is.na(lineage))
+      left_join(select(DATA$meta, depmap_id, lineage), by = "depmap_id")
+    if (!all_types) pc <- filter(pc, !is.na(lineage))
     res <- lapply(split(pc, pc$gene_name), function(g) {
+      if (all_types) {
+        return(data.frame(
+          gene_name = g$gene_name[1], n_lineage = nrow(g), n_other = 0L,
+          mean_lineage = mean(g$dependency), mean_other = NA_real_, cohen_d = NA_real_, p = NA_real_
+        ))
+      }
       a <- g$dependency[g$lineage == cancer]
       b <- g$dependency[g$lineage != cancer]
       if (length(a) < 5 || length(b) < 2) return(NULL)
       data.frame(
         gene_name = g$gene_name[1], n_lineage = length(a), n_other = length(b),
+        mean_lineage = mean(a), mean_other = mean(b),
         cohen_d = effsize::cohen.d(a, b)$estimate,
         p = suppressWarnings(wilcox.test(a, b)$p.value)
       )
@@ -583,26 +780,54 @@ server <- function(input, output, session) {
 
   dep_plot <- reactive({
     df <- panel_effects()
-    df <- df[order(df$cohen_d), ]
+    by_dependency <- input$rank_by == "dependency"
+    all_types <- input$cancer == ALL_CANCER
+    df$value <- if (by_dependency) df$mean_lineage else df$cohen_d
+    df <- df[order(df$value), ]
     df$gene_name <- factor(df$gene_name, levels = df$gene_name)
-    df$sig <- df$q < 0.05
+    df$sig <- !is.na(df$q) & df$q < 0.05
     df$role <- droplevels(factor(df$role, levels = names(ROLE_COLOURS)))
 
-    ggplot(df, aes(x = cohen_d, y = gene_name)) +
-      geom_vline(xintercept = 0, colour = "#5b6470") +
-      geom_segment(aes(x = 0, xend = cohen_d, yend = gene_name, colour = role), alpha = 0.55, linewidth = 0.7) +
+    if (by_dependency) {
+      subtitle <- if (all_types) {
+        "Mean CRISPR score across all cell lines. Below -0.5: dependency."
+      } else {
+        "Filled: mean CRISPR score in this lineage. Hollow diamond: mean in all other lineages.\nOutlined points: q < 0.05 (Wilcoxon lineage vs others, BH across the genes shown)"
+      }
+      x_lab <- if (all_types) {
+        sprintf("Mean CRISPR gene effect, all cell lines (n=%s)", format(max(df$n_lineage), big.mark = ","))
+      } else {
+        sprintf("Mean CRISPR gene effect, %s (n=%d)", tolower(cohort_label()), max(df$n_lineage))
+      }
+      x_scale <- scale_x_continuous(breaks = seq(-4, 2, by = 0.5))
+    } else {
+      subtitle <- "Negative d: lineage more dependent than the others.\nOutlined points: q < 0.05 (Wilcoxon, BH across the genes shown)"
+      x_lab <- sprintf(
+        "Cohen's d, %s (n=%d) vs all other lineages (n=%s)",
+        tolower(cohort_label()), max(df$n_lineage), format(max(df$n_other), big.mark = ",")
+      )
+      x_scale <- scale_x_continuous(breaks = seq(-2, 3, by = 0.5))
+    }
+
+    p <- ggplot(df, aes(x = value, y = gene_name)) +
+      geom_vline(xintercept = 0, colour = "#5b6470")
+    if (by_dependency) {
+      p <- p + geom_vline(xintercept = ESSENTIAL_CUT, colour = "#5b6470", linetype = "dashed")
+      if (!all_types) {
+        p <- p + geom_point(aes(x = mean_other), shape = 5, colour = COL_NEUTRAL, size = 2.4)
+      }
+    }
+    p +
+      geom_segment(aes(x = 0, xend = value, yend = gene_name, colour = role), alpha = 0.55, linewidth = 0.7) +
       geom_point(data = df[!df$sig, ], aes(colour = role), size = 2.6) +
       geom_point(data = df[df$sig, ], aes(fill = role), shape = 21, colour = COL_FG, size = 4, stroke = 1) +
       scale_colour_manual(values = ROLE_COLOURS, name = NULL) +
       scale_fill_manual(values = ROLE_COLOURS, guide = "none") +
-      scale_x_continuous(breaks = seq(-2, 3, by = 0.5)) +
+      x_scale +
       labs(
         title = paste("Dependency by gene:", cohort_label()),
-        subtitle = "Negative d: lineage more dependent than the others.\nOutlined points: q < 0.05 (Wilcoxon, BH across the genes shown)",
-        x = sprintf(
-          "Cohen's d, %s (n=%d) vs all other lineages (n=%s)",
-          tolower(cohort_label()), max(df$n_lineage), format(max(df$n_other), big.mark = ",")
-        ),
+        subtitle = subtitle,
+        x = x_lab,
         y = NULL
       ) +
       theme_academic() +
@@ -630,61 +855,365 @@ server <- function(input, output, session) {
   })
 
   output$dl_dep_png <- downloadHandler(
-    filename = function() paste0(input$cancer, "_gene_dependency.png"),
+    filename = function() paste0(input$cancer, "_gene_dependency_", input$rank_by, ".png"),
     content = function(file) {
       ggsave(file, plot = dep_plot(), width = 9, height = dep_height(nrow(panel_effects())) / 100,
              dpi = 200, bg = COL_BG)
     }
   )
 
-  # -- Tab 6: cell death GO sunburst (GOfan) -------------------------------------
+  # -- GO hierarchy ----------------------------------------------------------------
+  #
+  # The whole ontology is one WebGL scatter (layout precomputed in
+  # preprocess.R). It is drawn once per ontology; the enriched terms, their
+  # paths to the root, the gene's terms, search matches and labels are five
+  # overlay traces that are swapped through plotlyProxy, so changing a setting
+  # does not resend the ~26k background points.
 
-  go_input <- reactive({
-    cancer <- req(input$cancer)
-    validate(need(
-      cancer != ALL_CANCER,
-      "Choose a cancer type in the sidebar. The enrichment is computed per lineage."
-    ))
-    df <- DATA$go %>%
-      filter(lineage == cancer) %>%
-      select(ID, p.adjust, qvalue, count) %>%
-      as.data.frame()
-    validate(need(nrow(df) > 0, "No significantly enriched cell death terms for this lineage."))
-    df
-  })
+  go_valid <- reactive(req(input$cancer) != ALL_CANCER || req(input$rank_by) == "dependency")
+  go_onto_terms <- reactive(DATA$go_terms[[req(input$go_onto)]])
+  go_onto_edges <- reactive(DATA$go_edges[[req(input$go_onto)]])
 
-  go_sunburst <- function(backend) {
-    df <- go_input()
-    org <- org.Hs.eg.db::org.Hs.eg.db
-    g <- GOfan::getGraph(df, org = org, onto = "BP")
-    GOfan::sunburstGO(
-      df, org = org, g = g, fill = "qvalue", onto = "BP",
-      filterNodesByEdgeNumber = 0, plotBy = backend
+  # All significant terms for the lineage, ranking metric, ontology and test,
+  # sorted by the chosen term ranking. The plot takes the first go_max rows.
+  go_results <- reactive({
+    validate(need(go_valid(), MSG_SPECIFICITY_ALL))
+    cancer <- input$cancer
+    metric <- input$rank_by
+    onto <- req(input$go_onto)
+    method <- req(input$go_method)
+    cut <- as.numeric(req(input$go_p))
+    src <- if (method == "ora") DATA$go_ora else DATA$go_gsea
+    df <- src[src$lineage == cancer & src$metric == metric & src$ontology == onto & src$p.adjust < cut, ]
+    if (method == "gsea") {
+      if (input$go_dir == "neg") df <- df[df$NES < 0, ]
+      if (input$go_dir == "pos") df <- df[df$NES > 0, ]
+      df <- mutate(df, score = NES, hits = size, effect = abs(NES), genes = leading_edge)
+    } else {
+      df <- mutate(df, score = -log10(p.adjust), hits = count, effect = fold_enrichment)
+    }
+    df <- inner_join(df, select(go_onto_terms(), ID, term, depth, in_cell_death), by = "ID")
+    if (onto == "BP" && isTRUE(input$go_death)) df <- df[df$in_cell_death, ]
+    ord <- switch(
+      input$go_order,
+      p = order(df$p.adjust, -df$effect),
+      effect = order(-df$effect, df$p.adjust),
+      hits = order(-df$hits, df$p.adjust)
     )
-  }
-
-  go_static <- function() {
-    go_sunburst("ggplot2") +
-      scale_fill_gradient(low = "#d4e6f5", high = "#3f86bd", name = "-log10\nadj. p") +
-      labs(title = paste("Cell death GO terms:", cohort_label())) +
-      theme(
-        plot.background = element_rect(fill = COL_BG, colour = NA),
-        panel.background = element_rect(fill = COL_BG, colour = NA),
-        legend.background = element_rect(fill = COL_BG, colour = NA),
-        text = element_text(colour = COL_FG),
-        plot.title = element_text(face = "bold")
-      )
-  }
-
-  output$go_plot_static <- renderPlot({
-    req(input$go_backend == "ggplot2")
-    go_static()
-  }, bg = COL_BG)
-
-  output$go_plot_interactive <- plotly::renderPlotly({
-    req(input$go_backend == "plotly")
-    go_sunburst("plotly")
+    df[ord, ]
   })
+
+  go_highlight <- reactive(head(go_results(), input$go_max))
+
+  go_gene_terms <- reactive({
+    gene <- input$gene
+    if (!isTRUE(input$go_gene) || is.null(gene) || gene == "") return(character())
+    DATA$gene_go %>%
+      filter(gene_name == !!gene, ontology == !!input$go_onto) %>%
+      select(ID) %>%
+      collect() %>%
+      pull(ID)
+  })
+
+  go_search_text <- debounce(reactive(trimws(if (is.null(input$go_search)) "" else input$go_search)), 500)
+
+  go_search_terms <- reactive({
+    s <- go_search_text()
+    if (!nzchar(s)) return(character())
+    terms <- go_onto_terms()
+    hit <- if (grepl("^GO:[0-9]{7}$", s, ignore.case = TRUE)) {
+      terms$ID == toupper(s)
+    } else {
+      grepl(tolower(s), tolower(terms$term), fixed = TRUE)
+    }
+    head(terms$ID[hit], 200)
+  })
+
+  # Edges on the paths from the highlighted terms up to the root.
+  go_path_edges <- reactive({
+    edges <- go_onto_edges()
+    ids <- go_highlight()$ID
+    if (!isTRUE(input$go_paths) || length(ids) == 0) return(edges[0, ])
+    seen <- ids
+    frontier <- ids
+    while (length(frontier) > 0) {
+      parents <- edges$parent[edges$child %in% frontier]
+      frontier <- setdiff(parents, seen)
+      seen <- c(seen, frontier)
+    }
+    edges[edges$child %in% seen, ]
+  })
+
+  # Selected term (from a click on the graph, the table or a single search hit).
+  go_selected <- reactiveVal(NULL)
+
+  observeEvent(plotly::event_data("plotly_click", source = "go"), {
+    id <- plotly::event_data("plotly_click", source = "go")$customdata
+    if (length(id) == 1 && !is.na(id)) go_selected(id[[1]])
+  })
+
+  observeEvent(go_search_terms(), {
+    if (length(go_search_terms()) == 1) go_selected(go_search_terms())
+  })
+
+  # Overlay traces, always five so the proxy can replace them by index.
+  go_layer_traces <- reactive({
+    terms <- go_onto_terms()
+    ix <- setNames(seq_len(nrow(terms)), terms$ID)
+    hl <- go_highlight()
+    method <- input$go_method
+    blank <- function(type = "scattergl", mode = "markers", name = "") {
+      list(type = type, mode = mode, x = I(NA_real_), y = I(NA_real_), name = name,
+           hoverinfo = "skip", showlegend = FALSE)
+    }
+
+    # 1. paths to the root
+    e <- go_path_edges()
+    edges_tr <- if (nrow(e) == 0) blank(mode = "lines") else list(
+      type = "scattergl", mode = "lines",
+      x = I(as.vector(rbind(terms$x[ix[e$parent]], terms$x[ix[e$child]], NA))),
+      y = I(as.vector(rbind(terms$y[ix[e$parent]], terms$y[ix[e$child]], NA))),
+      line = list(color = "rgba(201,168,106,0.35)", width = 1),
+      hoverinfo = "skip", name = "Path to root", showlegend = FALSE
+    )
+
+    # 2. enriched terms
+    hl_tr <- if (nrow(hl) == 0) blank() else {
+      if (method == "ora") {
+        colorscale <- list(list(0, "#2b5d8f"), list(0.5, "#4da3e0"), list(1, "#e6f3ff"))
+        cmin <- min(hl$score)
+        cmax <- max(hl$score, cmin + 1e-6)
+        cb_title <- "-log10 adj. p"
+        hover <- sprintf("<b>%s</b><br>%s<br>adj. p = %s<br>genes: %d of %d, fold = %.2f",
+                         hl$term, hl$ID, format_p(hl$p.adjust), hl$count, hl$term_size, hl$fold_enrichment)
+      } else {
+        colorscale <- list(list(0, COL_ESSENTIAL), list(0.5, "#d9d9d9"), list(1, COL_GROWTH))
+        m <- max(abs(hl$score))
+        cmin <- -m
+        cmax <- m
+        cb_title <- "NES"
+        hover <- sprintf("<b>%s</b><br>%s<br>NES = %.2f, adj. p = %s<br>set size: %d",
+                         hl$term, hl$ID, hl$NES, format_p(hl$p.adjust), hl$size)
+      }
+      list(
+        type = "scattergl", mode = "markers",
+        x = I(terms$x[ix[hl$ID]]), y = I(terms$y[ix[hl$ID]]),
+        customdata = I(hl$ID), text = I(hover), hoverinfo = "text",
+        marker = list(
+          size = I(7 + 13 * sqrt(hl$hits / max(hl$hits))),
+          color = I(hl$score), colorscale = colorscale, cmin = cmin, cmax = cmax,
+          colorbar = list(title = list(text = cb_title, font = list(color = COL_FG)),
+                          tickfont = list(color = COL_FG), len = 0.5, thickness = 12),
+          line = list(color = I(ifelse(hl$in_cell_death, COL_CELL_DEATH, COL_BG)),
+                      width = I(ifelse(hl$in_cell_death, 2.5, 0.5)))
+        ),
+        name = "Enriched terms", showlegend = FALSE
+      )
+    }
+
+    # 3. terms annotated to the selected gene
+    gt <- intersect(go_gene_terms(), terms$ID)
+    gene_tr <- if (length(gt) == 0) blank() else list(
+      type = "scattergl", mode = "markers",
+      x = I(terms$x[ix[gt]]), y = I(terms$y[ix[gt]]),
+      customdata = I(gt), text = I(paste0(terms$term[ix[gt]], "<br>", gt, "<br>annotated to ", input$gene)),
+      hoverinfo = "text",
+      marker = list(symbol = "circle-open", size = 10, color = COL_GOLD, line = list(width = 1.5)),
+      name = paste(input$gene, "terms"), showlegend = FALSE
+    )
+
+    # 4. search matches and the selected term
+    st <- unique(c(go_search_terms(), intersect(go_selected(), terms$ID)))
+    search_tr <- if (length(st) == 0) blank() else list(
+      type = "scattergl", mode = "markers",
+      x = I(terms$x[ix[st]]), y = I(terms$y[ix[st]]),
+      customdata = I(st), text = I(paste0(terms$term[ix[st]], "<br>", st)), hoverinfo = "text",
+      marker = list(symbol = "diamond-open", size = 14, color = "#ffffff", line = list(width = 2)),
+      name = "Search matches", showlegend = FALSE
+    )
+
+    # 5. labels: top 20 enriched terms, plus search matches when there are few
+    lab_ids <- unique(c(if (isTRUE(input$go_labels)) head(hl$ID, 20), if (length(st) <= 10) st))
+    label_tr <- if (length(lab_ids) == 0) blank(type = "scatter", mode = "text") else list(
+      type = "scatter", mode = "text",
+      x = I(terms$x[ix[lab_ids]]), y = I(terms$y[ix[lab_ids]]),
+      text = I(terms$term[ix[lab_ids]]), textposition = "top center",
+      textfont = list(color = COL_FG, size = 11),
+      hoverinfo = "skip", showlegend = FALSE
+    )
+
+    list(edges_tr, hl_tr, gene_tr, search_tr, label_tr)
+  })
+
+  output$go_graph <- plotly::renderPlotly({
+    validate(need(go_valid(), MSG_SPECIFICITY_ALL))
+    terms <- go_onto_terms()
+    axis <- list(visible = FALSE, showgrid = FALSE, zeroline = FALSE)
+    # Two background traces (other terms, cell-death subtree) with one colour
+    # each, which keeps the payload far smaller than a per-point colour array.
+    base_trace <- function(t, colour) {
+      list(type = "scattergl", mode = "markers", x = I(t$x), y = I(t$y),
+           customdata = I(t$ID), text = I(t$term),
+           hovertemplate = "%{text}<br>%{customdata}<extra></extra>",
+           marker = list(size = 4, color = colour), showlegend = FALSE)
+    }
+    base <- list(
+      base_trace(terms[!terms$in_cell_death, ], "#3a3f47"),
+      base_trace(terms[terms$in_cell_death, ], "#7a5424")
+    )
+    p <- plotly::plot_ly(source = "go") %>%
+      plotly::layout(
+        paper_bgcolor = COL_BG, plot_bgcolor = COL_BG,
+        xaxis = axis, yaxis = c(axis, list(scaleanchor = "x")),
+        margin = list(l = 0, r = 0, t = 10, b = 0),
+        hoverlabel = list(bgcolor = "#1d2026", font = list(color = COL_FG)),
+        dragmode = "pan"
+      ) %>%
+      plotly::config(scrollZoom = TRUE, displaylogo = FALSE) %>%
+      plotly::event_register("plotly_click")
+    p <- plotly::plotly_build(p)
+    # Seed the overlays with the current settings; later changes go through
+    # the proxy below.
+    p$x$data <- c(base, isolate(go_layer_traces()))
+    p
+  })
+
+  # Overlays sit after the two background traces, at indices 2 to 6.
+  observe({
+    traces <- go_layer_traces()
+    proxy <- plotly::plotlyProxy("go_graph", session)
+    plotly::plotlyProxyInvoke(proxy, "deleteTraces", as.list(2:6))
+    plotly::plotlyProxyInvoke(proxy, "addTraces", traces)
+  })
+
+  output$go_summary <- renderUI({
+    res <- go_results()
+    hl <- go_highlight()
+    metric <- input$rank_by
+    test <- if (input$go_method == "ora") {
+      hits <- if (metric == "specificity") {
+        "genes with Cohen's d <= -0.5 and q < 0.05 (lineage vs others)"
+      } else {
+        "genes with mean CRISPR score <= -0.5"
+      }
+      paste("Over-representation (one-sided Fisher's exact / hypergeometric) of", hits,
+            "against all screened genes.")
+    } else {
+      paste("GSEA (fgsea) of all genes ranked by",
+            if (metric == "specificity") "Cohen's d (lineage vs others)." else "mean CRISPR score.")
+    }
+    n_conn <- length(setdiff(unique(c(go_path_edges()$parent, go_path_edges()$child)), hl$ID))
+    tags$div(
+      class = "mb-2",
+      tags$div(
+        class = "d-flex gap-4 flex-wrap",
+        tags$span(tags$strong(nrow(res)), " significant terms"),
+        tags$span(tags$strong(nrow(hl)), " highlighted"),
+        tags$span(tags$strong(n_conn), " ancestor terms on the paths"),
+        if (length(go_search_terms()) > 0) tags$span(tags$strong(length(go_search_terms())), " search matches")
+      ),
+      tags$p(class = "small text-muted mb-0",
+             sprintf("%s, %s. %s BH-adjusted p < %s.", cohort_label(),
+                     names(GO_ONTOLOGIES)[GO_ONTOLOGIES == input$go_onto], test, input$go_p))
+    )
+  })
+
+  output$go_term_detail <- renderUI({
+    id <- go_selected()
+    if (is.null(id)) return(tags$p(class = "small text-muted", "Click a term to see its details."))
+    terms <- go_onto_terms()
+    t <- terms[terms$ID == id, ]
+    if (nrow(t) == 0) return(NULL)
+    edges <- go_onto_edges()
+    parents <- terms$term[match(edges$parent[edges$child == id], terms$ID)]
+    res <- tryCatch(go_results(), error = function(e) NULL)
+    r <- if (is.null(res)) NULL else res[res$ID == id, ]
+    stats <- if (is.null(r) || nrow(r) == 0) {
+      tags$p("Not significant for the current settings.")
+    } else if (input$go_method == "ora") {
+      tags$p(sprintf("Adj. p = %s, %d of %d term genes in the list, fold enrichment %.2f.",
+                     format_p(r$p.adjust), r$count, r$term_size, r$fold_enrichment))
+    } else {
+      tags$p(sprintf("NES = %.2f, adj. p = %s, set size %d.", r$NES, format_p(r$p.adjust), r$size))
+    }
+    genes <- if (!is.null(r) && nrow(r) > 0) {
+      tags$p(tags$strong(if (input$go_method == "ora") "Genes in the list: " else "Leading edge: "),
+             gsub("/", ", ", r$genes))
+    }
+    gene <- input$gene
+    annotated <- if (!is.null(gene) && gene != "") {
+      n <- DATA$gene_go %>% filter(gene_name == !!gene, ID == !!id) %>% select(ID) %>% collect() %>% nrow()
+      tags$li(sprintf("%s %s annotated to this term (or a child term).", gene, if (n > 0) "is" else "is not"))
+    }
+    tags$div(
+      class = "p-3 mt-2",
+      style = "background: #1d2026; border-radius: 6px;",
+      tags$h5(t$term),
+      tags$p(tags$a(href = paste0("https://www.ebi.ac.uk/QuickGO/term/", id), target = "_blank", id)),
+      tags$ul(
+        tags$li(sprintf("Depth %d; %d screened genes annotated.", t$depth, t$n_genes)),
+        tags$li(if (t$in_cell_death) "In the cell-death subtree (GO:0008219)." else "Not under cell death."),
+        tags$li("Parents: ", if (length(parents)) paste(parents, collapse = "; ") else "none (root)"),
+        annotated
+      ),
+      stats,
+      genes
+    )
+  })
+
+  go_table_df <- reactive({
+    df <- go_results()
+    if (input$go_method == "ora") {
+      transmute(df, ID, Term = term, `Genes in list` = count, `Term size` = term_size,
+                `Fold enrichment` = round(fold_enrichment, 2), p = signif(p, 3),
+                `Adj. p` = signif(p.adjust, 3), `Cell death` = in_cell_death,
+                Genes = gsub("/", ", ", genes))
+    } else {
+      transmute(df, ID, Term = term, `Set size` = size, NES = round(NES, 2), p = signif(p, 3),
+                `Adj. p` = signif(p.adjust, 3), `Cell death` = in_cell_death,
+                `Leading edge` = gsub("/", ", ", genes))
+    }
+  })
+
+  output$go_table <- renderDT({
+    df <- go_table_df()
+    datatable(
+      df,
+      rownames = FALSE,
+      selection = "single",
+      filter = "top",
+      options = list(
+        pageLength = 15, scrollX = TRUE,
+        columnDefs = list(list(
+          targets = ncol(df) - 1,
+          render = DT::JS(
+            "function(data, type) {",
+            "  if (type === 'display' && data && data.length > 80) {",
+            "    return '<span title=\"' + data + '\">' + data.substr(0, 80) + '...</span>';",
+            "  }",
+            "  return data;",
+            "}"
+          )
+        ))
+      )
+    )
+  })
+
+  # A table row selects that term and shows it on the graph.
+  observeEvent(input$go_table_rows_selected, {
+    id <- go_table_df()$ID[input$go_table_rows_selected]
+    if (length(id) == 1) {
+      go_selected(id)
+      nav_select("go_view", "Hierarchy")
+    }
+  })
+
+  output$dl_go_csv <- downloadHandler(
+    filename = function() {
+      paste0(input$cancer, "_GO_", input$go_onto, "_", input$go_method, "_", input$rank_by, ".csv")
+    },
+    content = function(file) write.csv(go_table_df(), file, row.names = FALSE)
+  )
 
   # -- Reset -------------------------------------------------------------------
 
@@ -692,6 +1221,7 @@ server <- function(input, output, session) {
     updateSelectInput(session, "cancer", selected = DEFAULT_CANCER)
     updateSelectizeInput(session, "gene", selected = DEFAULT_GENE)
     updateCheckboxInput(session, "overlay", value = TRUE)
+    updateRadioButtons(session, "rank_by", selected = DEFAULT_RANK)
   })
 }
 

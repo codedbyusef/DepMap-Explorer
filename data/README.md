@@ -4,7 +4,7 @@ DepMap Explorer does not ship any data files. The app reads preprocessed Parquet
 
 ## Get the data
 
-Option 1, download the prebuilt files (about 725 MB) from the GitHub Release `data-24Q4`:
+Option 1, download the prebuilt files (about 750 MB) from the GitHub Release `data-24Q4-v2`:
 
 ```
 Rscript requirements.R
@@ -17,8 +17,10 @@ Option 2, build them from DepMap yourself (below).
 
 ```
 Rscript requirements.R   # installs everything, including the build-only packages
-Rscript preprocess.R     # writes the Parquet files below into data/
+Rscript preprocess.R <raw_dir>   # writes the Parquet files below into data/
 ```
+
+To rebuild only the derived tables from an existing `crispr.parquet` and `meta.parquet` (no raw CSVs needed), run `Rscript preprocess.R effects`; `Rscript preprocess.R go` redoes only the GO files. The GO step takes about 11 minutes, mostly GSEA.
 
 `preprocess.R <raw_dir>` reads four files from the DepMap Public 24Q4 download (`CRISPRGeneEffect.csv`, `OmicsCNGene.csv`, `OmicsSomaticMutations.csv`, `Model.csv`). It reads the wide tables in gene chunks to keep memory low, but still run it under a cap so it cannot starve the machine: `systemd-run --user --scope -p MemoryMax=5G -p MemorySwapMax=0 Rscript preprocess.R <raw_dir>`. The app never reads the raw files.
 
@@ -30,8 +32,13 @@ Rscript preprocess.R     # writes the Parquet files below into data/
 | `copy_number.parquet` | log2 copy number per cell line and gene, sorted by gene |
 | `mutations.parquet` | mutation calls per cell line and gene, sorted by gene |
 | `meta.parquet` | cell line name, primary disease, lineage |
-| `lineage_effects.parquet` | Cohen's d, Welch p and BH q for every gene, each lineage vs all other lineages (lineages with at least 5 lines) |
-| `go_enrichment.parquet` | GO Biological Process terms under cell death (GO:0008219) enriched among each lineage's selective dependencies |
+| `lineage_effects.parquet` | For every gene and lineage (lineages with at least 5 lines): Cohen's d, Welch p and BH q vs all other lineages, plus the lineage's mean and median CRISPR score and the share of lines with score <= -0.5 |
+| `pan_effects.parquet` | Mean and median CRISPR score and share of dependent lines for every gene across all cell lines |
+| `gene_go.parquet` | GO BP and CC terms for each screened gene, including ancestor terms (org.Hs.eg.db GOALL), sorted by gene |
+| `go_terms.parquet` | Every GO BP and CC term with its depth and a precomputed radial layout (x, y), number of screened genes, and whether it is under cell death (GO:0008219) |
+| `go_edges.parquet` | The GO is_a and part_of parent-child edges |
+| `go_ora.parquet` | Over-representation results (hypergeometric, BH) for each lineage x ranking (specificity, dependency) x ontology, adj. p < 0.25, with fold enrichment and the genes |
+| `go_gsea.parquet` | GSEA (fgsea) results for the same combinations on all genes ranked by Cohen's d or mean score, adj. p < 0.25, with leading-edge genes |
 
 The three large tables are sorted by gene and written in small row groups, so `arrow` reads only the rows for the selected gene.
 
@@ -43,4 +50,4 @@ These files are **derived data**, not the original DepMap files. They come from 
 
 ## Deploying
 
-The app stops at startup with a message if a file is missing. For shinyapps.io, run `Rscript get_data.R` on your machine just before `rsconnect::deployApp()` so the Parquet files go into the bundle. The bundle limit on the Free and Starter plans is 1 GB and these files take about 725 MB. This avoids a 470 MB download every time an idle instance restarts.
+The app stops at startup with a message if a file is missing. For shinyapps.io, run `Rscript get_data.R` on your machine just before `rsconnect::deployApp()` so the Parquet files go into the bundle. The bundle limit on the Free and Starter plans is 1 GB and these files take about 750 MB. This avoids a 470 MB download every time an idle instance restarts.
