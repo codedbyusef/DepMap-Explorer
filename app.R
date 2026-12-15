@@ -43,6 +43,11 @@ library(arrow)
 ALL_CANCER <- "__all__"
 DEFAULT_CANCER <- ALL_CANCER
 DEFAULT_GENE <- "BCL2L1"
+GROUPINGS <- c("Lineage" = "lineage", "Histology" = "histology")
+DEFAULT_GROUPING <- "lineage"
+MIN_GROUP_N <- 5
+LOW_POWER_N <- 15
+OTHER_TEXT <- c(lineage = "other lineages", histology = "other histology groups")
 ESSENTIAL_CUT <- -0.5
 # DepMap's discretized copy-number calls (log2(CN ratio + 1) scale, diploid ~ 1):
 # heterozygous loss is (0.521, 0.731], deep deletion is <= 0.521. Any loss call
@@ -65,11 +70,11 @@ DATA_DIR <- "data"
 # the gene more than other lineages do. Specificity needs a single lineage.
 RANK_CHOICES <- c(
   "Dependency score (mean CRISPR effect)" = "dependency",
-  "Cancer-type specificity (d vs other lineages)" = "specificity"
+  "Cancer-type specificity (d vs other groups)" = "specificity"
 )
 DEFAULT_RANK <- "dependency"
 MSG_SPECIFICITY_ALL <- paste(
-  "Cancer-type specificity compares one lineage against all others.",
+  "Cancer-type specificity compares one group against all others.",
   "Choose a cancer type in the sidebar, or rank by dependency score."
 )
 
@@ -117,29 +122,53 @@ open_data <- function(dir = DATA_DIR) {
     }
     p
   }
-  effects <- read_parquet(path("lineage_effects.parquet"))
+  read_group <- function(file, col) read_parquet(path(file)) %>% rename(group = all_of(col))
+  meta <- read_parquet(path("meta.parquet"))
+  has_hist <- "histology" %in% names(meta) &&
+    all(file.exists(file.path(dir, c("histology_effects.parquet", "go_ora_histology.parquet", "go_gsea_histology.parquet"))))
+  groupings <- if (has_hist) c("lineage", "histology") else "lineage"
+  effects_by <- setNames(lapply(groupings, function(g) read_group(paste0(g, "_effects.parquet"), g)), groupings)
+  ora_by <- setNames(lapply(groupings, function(g) {
+    read_group(if (g == "lineage") "go_ora.parquet" else paste0("go_ora_", g, ".parquet"), g)
+  }), groupings)
+  gsea_by <- setNames(lapply(groupings, function(g) {
+    read_group(if (g == "lineage") "go_gsea.parquet" else paste0("go_gsea_", g, ".parquet"), g)
+  }), groupings)
+  crispr <- open_dataset(path("crispr.parquet"))
+  with_data <- crispr %>% select(depmap_id) %>% distinct() %>% collect() %>% pull(depmap_id)
+  group_n <- setNames(lapply(groupings, function(g) {
+    v <- meta[[g]][meta$depmap_id %in% with_data]
+    table(v[!is.na(v)])
+  }), groupings)
+  ce_file <- file.path(dir, "common_essentials.parquet")
+  common_essentials <- if (file.exists(ce_file)) read_parquet(ce_file)$gene_name else NULL
   # Coordinates rounded to 3 decimals: plenty for the screen, and it roughly
   # halves the graph payload sent to the browser.
   go_terms <- read_parquet(path("go_terms.parquet")) %>% mutate(x = round(x, 3), y = round(y, 3))
   go_edges <- read_parquet(path("go_edges.parquet"))
   list(
-    crispr = open_dataset(path("crispr.parquet")),
+    crispr = crispr,
     cn = open_dataset(path("copy_number.parquet")),
     mut = open_dataset(path("mutations.parquet")),
     gene_go = open_dataset(path("gene_go.parquet")),
-    meta = read_parquet(path("meta.parquet")),
-    effects = effects,
+    meta = meta,
+    effects = effects_by,
     pan = read_parquet(path("pan_effects.parquet")),
-    go_ora = read_parquet(path("go_ora.parquet")),
-    go_gsea = read_parquet(path("go_gsea.parquet")),
+    go_ora = ora_by,
+    go_gsea = gsea_by,
+    group_n = group_n,
+    common_essentials = common_essentials,
     # Per-ontology hierarchy, split once so each session reuses it.
     go_terms = split(go_terms, go_terms$ontology),
     go_edges = split(go_edges, go_edges$ontology),
-    genes = sort(unique(effects$gene_name))
+    genes = sort(unique(effects_by$lineage$gene_name))
   )
 }
 
 DATA <- open_data()
+GROUP_CHOICES <- GROUPINGS[GROUPINGS %in% names(DATA$effects)]
+
+group_label <- function(x, grouping) if (grouping == "lineage") pretty_label(x) else x
 
 theme_academic <- function() {
   theme_minimal(base_size = 13) +
@@ -206,11 +235,13 @@ ui <- page_sidebar(
   theme = app_theme,
   sidebar = sidebar(
     width = 300,
+    selectInput("group_by", "Group by", choices = GROUP_CHOICES, selected = DEFAULT_GROUPING),
     selectInput(
-      "cancer", "Cancer type",
+      "cancer", "Group",
       choices = c("Loading..." = ""),
       selected = ""
     ),
+    uiOutput("group_note"),
     selectizeInput(
       "gene", "Gene",
       choices = NULL,
@@ -222,6 +253,15 @@ ui <- page_sidebar(
       )
     ),
     checkboxInput("overlay", "Split by WT vs Altered", value = TRUE),
+    if (!is.null(DATA$common_essentials)) {
+      tagList(
+        checkboxInput("excl_ce", "Exclude common-essential genes", value = FALSE),
+        tags$p(
+          class = "small text-muted",
+          "Applies to Gene Rankings and the group-mean downloads. GO enrichment is precomputed and unaffected."
+        )
+      )
+    },
     radioButtons("rank_by", "Rank genes by", choices = RANK_CHOICES, selected = DEFAULT_RANK),
     tags$p(
       class = "small text-muted",
@@ -276,6 +316,8 @@ ui <- page_sidebar(
       sliderInput("rank_label_n", "Label the top genes", min = 0, max = 50, value = 15, step = 5),
       withSpinner(plotOutput("rank_plot", height = "420px"), color = "#c9a86a"),
       downloadButton("dl_rank_csv", "Download CSV", class = "btn-sm my-2"),
+      downloadButton("dl_group_mean", "Group mean CRISPR scores (all groups)", class = "btn-sm my-2"),
+      downloadButton("dl_group_diff", "Group minus other groups (all groups)", class = "btn-sm my-2"),
       withSpinner(DTOutput("rank_table"), color = "#c9a86a")
     ),
 
@@ -334,7 +376,7 @@ ui <- page_sidebar(
           ),
           checkboxInput("go_gene", "Mark terms annotated to the selected gene", value = FALSE),
           textInput("go_search", "Find a term (name or GO ID)", placeholder = "e.g. apoptotic or GO:0006915"),
-          checkboxInput("go_paths", "Draw paths to the root", value = TRUE),
+          checkboxInput("go_paths", "Draw paths to the root", value = FALSE),
           checkboxInput("go_labels", "Label the top 20 terms", value = TRUE)
         ),
         tags$div(
@@ -349,17 +391,17 @@ ui <- page_sidebar(
                 "The whole ontology (is_a and part_of) laid out radially: the root is in the centre and",
                 "each ring is one level deeper. Gray points are all GO terms; the cell-death subtree is",
                 "tinted orange. Coloured points are the enriched terms for the current settings, sized by",
-                "gene count, with an orange ring if they sit under cell death. Lines show their paths to the root.",
-                "Scroll to zoom, drag to pan, click a point for details."
-              ),
-              uiOutput("go_term_detail")
+                "gene count, with an orange ring if they sit under cell death. Scroll to zoom, drag to pan,",
+                "click a point for details. Paths to the root are off by default; tick the box on the left to draw them."
+              )
             ),
             nav_panel(
               "Enrichment table",
               downloadButton("dl_go_csv", "Download CSV", class = "btn-sm my-2"),
               withSpinner(DTOutput("go_table"), color = "#c9a86a")
             )
-          )
+          ),
+          uiOutput("go_term_detail")
         )
       )
     )
@@ -374,21 +416,41 @@ server <- function(input, output, session) {
 
   # Fill the dropdown and gene search once the data is available.
   observe({
-    d <- DATA
-
-    lineages <- sort(unique(stats::na.omit(d$meta$lineage)))
-    updateSelectInput(
-      session, "cancer",
-      choices = c(
-        setNames(ALL_CANCER, "All Cancer Types"),
-        setNames(lineages, pretty_label(lineages))
-      ),
-      selected = DEFAULT_CANCER
-    )
-
-    genes <- d$genes
+    genes <- DATA$genes
     updateSelectizeInput(session, "gene", choices = genes, selected = DEFAULT_GENE, server = FALSE)
   })
+
+  gcol <- reactive(req(input$group_by))
+
+  observeEvent(input$group_by, {
+    g <- input$group_by
+    n <- DATA$group_n[[g]]
+    groups <- sort(names(n))
+    labels <- sprintf(
+      "%s (n = %d%s)", group_label(groups, g), as.integer(n[groups]),
+      ifelse(n[groups] < MIN_GROUP_N, ", too few", "")
+    )
+    cur <- isolate(input$cancer)
+    updateSelectInput(
+      session, "cancer",
+      choices = c(setNames(ALL_CANCER, "All Cancer Types"), setNames(groups, labels)),
+      selected = if (!is.null(cur) && cur %in% groups) cur else DEFAULT_CANCER
+    )
+  })
+
+  output$group_note <- renderUI({
+    cancer <- input$cancer
+    if (is.null(cancer) || cancer %in% c("", ALL_CANCER)) return(NULL)
+    n <- DATA$group_n[[gcol()]][cancer]
+    if (is.na(n) || n >= LOW_POWER_N) return(NULL)
+    tags$p(
+      class = "small text-warning",
+      sprintf("Only %d cell lines in this group: results are low-powered.", n),
+      if (n < MIN_GROUP_N) sprintf("Groups under %d lines are left out of rankings and enrichment.", MIN_GROUP_N)
+    )
+  })
+
+  ce_genes <- reactive(if (isTRUE(input$excl_ce)) DATA$common_essentials else character())
 
   # One row per cell line with CRISPR data for the selected gene, joined with
   # metadata, copy number and mutation status. Depends only on the gene, so
@@ -436,13 +498,14 @@ server <- function(input, output, session) {
     df <- gene_frame()
     cancer <- req(input$cancer)
     if (cancer != ALL_CANCER) {
-      df <- filter(df, lineage == cancer)
+      col <- gcol()
+      df <- df[!is.na(df[[col]]) & df[[col]] == cancer, ]
     }
     df
   })
 
   cohort_label <- reactive({
-    if (input$cancer == ALL_CANCER) "All Cancer Types" else pretty_label(input$cancer)
+    if (input$cancer == ALL_CANCER) "All Cancer Types" else group_label(input$cancer, gcol())
   })
 
   # -- Tab 1: distribution -----------------------------------------------------
@@ -521,7 +584,8 @@ server <- function(input, output, session) {
         `CRISPR Gene Effect` = round(dependency, 3),
         `Mutation Status` = status,
         `Copy Number (log2)` = round(log_copy_number, 2),
-        Lineage = lineage
+        Lineage = lineage,
+        Histology = histology
       ) %>%
       arrange(`CRISPR Gene Effect`)
   })
@@ -592,9 +656,10 @@ server <- function(input, output, session) {
     pct_essential <- mean(df$dependency < ESSENTIAL_CUT) * 100
     pct_growth <- mean(df$dependency > 0) * 100
 
+    grouping <- gcol()
     top <- df %>%
-      filter(!is.na(lineage)) %>%
-      group_by(lineage) %>%
+      filter(!is.na(.data[[grouping]])) %>%
+      group_by(group = .data[[grouping]]) %>%
       summarise(n = n(), median = median(dependency), .groups = "drop") %>%
       filter(n >= 3) %>%
       arrange(median) %>%
@@ -610,12 +675,12 @@ server <- function(input, output, session) {
         tags$li(tags$strong("Growth benefit (score > 0): "), sprintf("%.1f%%", pct_growth))
       ),
       tags$h6("Strongest median dependency by cancer type (top 5)"),
-      tags$p(class = "small text-muted", "Lineages with at least 3 cell lines."),
+      tags$p(class = "small text-muted", "Groups with at least 3 cell lines."),
       tags$ol(
         lapply(seq_len(nrow(top)), function(i) {
           tags$li(sprintf(
             "%s: median %.2f (n = %d)",
-            pretty_label(top$lineage[i]), top$median[i], top$n[i]
+            group_label(top$group[i], grouping), top$median[i], top$n[i]
           ))
         })
       )
@@ -635,11 +700,12 @@ server <- function(input, output, session) {
         transmute(gene_name, n, mean_effect, median_effect, frac_dependent,
                   cohen_d = NA_real_, q = NA_real_)
     } else {
-      df <- DATA$effects %>%
-        filter(lineage == cancer) %>%
+      df <- DATA$effects[[gcol()]] %>%
+        filter(group == cancer) %>%
         transmute(gene_name, n = n_lineage, mean_effect, median_effect, frac_dependent, cohen_d, q)
     }
-    validate(need(nrow(df) > 0, "No genes for this cancer type (lineages need at least 5 cell lines)."))
+    df <- filter(df, !gene_name %in% ce_genes())
+    validate(need(nrow(df) > 0, "No genes for this group (groups need at least 5 cell lines)."))
     df$score <- if (metric == "dependency") df$mean_effect else df$cohen_d
     df %>% arrange(score) %>% mutate(rank = row_number())
   })
@@ -665,7 +731,7 @@ server <- function(input, output, session) {
     metric <- input$rank_by
     top <- head(df, input$rank_label_n)
     sel <- df[df$gene_name %in% input$gene, ]
-    y_lab <- if (metric == "dependency") "Mean CRISPR gene effect" else "Cohen's d vs other lineages"
+    y_lab <- if (metric == "dependency") "Mean CRISPR gene effect" else paste("Cohen's d vs", OTHER_TEXT[[gcol()]])
     p <- ggplot(df, aes(x = rank, y = score)) +
       geom_hline(yintercept = if (metric == "dependency") c(ESSENTIAL_CUT, 0) else 0,
                  linetype = "dashed", colour = "#5b6470") +
@@ -714,6 +780,32 @@ server <- function(input, output, session) {
     content = function(file) write.csv(rank_table_df(), file, row.names = FALSE)
   )
 
+  group_means_long <- reactive({
+    grouping <- gcol()
+    DATA$effects[[grouping]] %>%
+      filter(!gene_name %in% ce_genes()) %>%
+      transmute(Gene = gene_name, Mean_CRISPR_score = mean_effect,
+                Cancer_type = group_label(group, grouping))
+  })
+
+  output$dl_group_mean <- downloadHandler(
+    filename = function() paste0("gene_mean_effect_by_", gcol(), ".csv"),
+    content = function(file) write.csv(group_means_long(), file, row.names = FALSE)
+  )
+
+  output$dl_group_diff <- downloadHandler(
+    filename = function() paste0("gene_mean_effect_minus_other_", gcol(), "s.csv"),
+    content = function(file) {
+      out <- group_means_long() %>%
+        group_by(Gene) %>%
+        mutate(k = n(), Mean_CRISPR_score = Mean_CRISPR_score - (sum(Mean_CRISPR_score) - Mean_CRISPR_score) / (k - 1)) %>%
+        filter(k > 1) %>%
+        ungroup() %>%
+        select(Gene, Mean_CRISPR_score, Cancer_type)
+      write.csv(out, file, row.names = FALSE)
+    }
+  )
+
   # -- Dependency plot (cell death panel, lineage vs all others) ----------------
 
   # Gene picker. Fill the choices once; ticking role groups rewrites the
@@ -751,8 +843,8 @@ server <- function(input, output, session) {
       filter(gene_name %in% !!genes) %>%
       select(depmap_id, gene_name, dependency) %>%
       collect() %>%
-      left_join(select(DATA$meta, depmap_id, lineage), by = "depmap_id")
-    if (!all_types) pc <- filter(pc, !is.na(lineage))
+      left_join(select(DATA$meta, depmap_id, group = all_of(gcol())), by = "depmap_id")
+    if (!all_types) pc <- filter(pc, !is.na(group))
     res <- lapply(split(pc, pc$gene_name), function(g) {
       if (all_types) {
         return(data.frame(
@@ -760,8 +852,8 @@ server <- function(input, output, session) {
           mean_lineage = mean(g$dependency), mean_other = NA_real_, cohen_d = NA_real_, p = NA_real_
         ))
       }
-      a <- g$dependency[g$lineage == cancer]
-      b <- g$dependency[g$lineage != cancer]
+      a <- g$dependency[g$group == cancer]
+      b <- g$dependency[g$group != cancer]
       if (length(a) < 5 || length(b) < 2) return(NULL)
       data.frame(
         gene_name = g$gene_name[1], n_lineage = length(a), n_other = length(b),
@@ -771,7 +863,7 @@ server <- function(input, output, session) {
       )
     })
     df <- bind_rows(res)
-    validate(need(nrow(df) > 0, "Not enough cell lines in this lineage (at least 5 are needed)."))
+    validate(need(nrow(df) > 0, "Not enough cell lines in this group (at least 5 are needed)."))
     df$q <- p.adjust(df$p, method = "BH")
     df <- left_join(df, GENE_PANEL, by = "gene_name")
     df$role[is.na(df$role)] <- "added gene"
@@ -792,7 +884,7 @@ server <- function(input, output, session) {
       subtitle <- if (all_types) {
         "Mean CRISPR score across all cell lines. Below -0.5: dependency."
       } else {
-        "Filled: mean CRISPR score in this lineage. Hollow diamond: mean in all other lineages.\nOutlined points: q < 0.05 (Wilcoxon lineage vs others, BH across the genes shown)"
+        sprintf("Filled: mean CRISPR score in this group. Hollow diamond: mean in all %s.\nOutlined points: q < 0.05 (Wilcoxon group vs others, BH across the genes shown)", OTHER_TEXT[[gcol()]])
       }
       x_lab <- if (all_types) {
         sprintf("Mean CRISPR gene effect, all cell lines (n=%s)", format(max(df$n_lineage), big.mark = ","))
@@ -801,10 +893,10 @@ server <- function(input, output, session) {
       }
       x_scale <- scale_x_continuous(breaks = seq(-4, 2, by = 0.5))
     } else {
-      subtitle <- "Negative d: lineage more dependent than the others.\nOutlined points: q < 0.05 (Wilcoxon, BH across the genes shown)"
+      subtitle <- "Negative d: group more dependent than the others.\nOutlined points: q < 0.05 (Wilcoxon, BH across the genes shown)"
       x_lab <- sprintf(
-        "Cohen's d, %s (n=%d) vs all other lineages (n=%s)",
-        tolower(cohort_label()), max(df$n_lineage), format(max(df$n_other), big.mark = ",")
+        "Cohen's d, %s (n=%d) vs all %s (n=%s)",
+        tolower(cohort_label()), max(df$n_lineage), OTHER_TEXT[[gcol()]], format(max(df$n_other), big.mark = ",")
       )
       x_scale <- scale_x_continuous(breaks = seq(-2, 3, by = 0.5))
     }
@@ -883,8 +975,9 @@ server <- function(input, output, session) {
     onto <- req(input$go_onto)
     method <- req(input$go_method)
     cut <- as.numeric(req(input$go_p))
-    src <- if (method == "ora") DATA$go_ora else DATA$go_gsea
-    df <- src[src$lineage == cancer & src$metric == metric & src$ontology == onto & src$p.adjust < cut, ]
+    tables <- if (method == "ora") DATA$go_ora else DATA$go_gsea
+    src <- tables[[if (cancer == ALL_CANCER) "lineage" else gcol()]]
+    df <- src[src$group == cancer & src$metric == metric & src$ontology == onto & src$p.adjust < cut, ]
     if (method == "gsea") {
       if (input$go_dir == "neg") df <- df[df$NES < 0, ]
       if (input$go_dir == "pos") df <- df[df$NES > 0, ]
@@ -961,6 +1054,9 @@ server <- function(input, output, session) {
     terms <- go_onto_terms()
     ix <- setNames(seq_len(nrow(terms)), terms$ID)
     hl <- go_highlight()
+    # Named vectors would be sent through plotlyProxy as JSON objects instead of
+    # arrays, and plotly.js then ignores the marker colours (points turn red).
+    hl[] <- lapply(hl, unname)
     method <- input$go_method
     blank <- function(type = "scattergl", mode = "markers", name = "") {
       list(type = type, mode = mode, x = I(NA_real_), y = I(NA_real_), name = name,
@@ -1092,7 +1188,7 @@ server <- function(input, output, session) {
     metric <- input$rank_by
     test <- if (input$go_method == "ora") {
       hits <- if (metric == "specificity") {
-        "genes with Cohen's d <= -0.5 and q < 0.05 (lineage vs others)"
+        "genes with Cohen's d <= -0.5 and q < 0.05 (group vs others)"
       } else {
         "genes with mean CRISPR score <= -0.5"
       }
@@ -1100,7 +1196,7 @@ server <- function(input, output, session) {
             "against all screened genes.")
     } else {
       paste("GSEA (fgsea) of all genes ranked by",
-            if (metric == "specificity") "Cohen's d (lineage vs others)." else "mean CRISPR score.")
+            if (metric == "specificity") "Cohen's d (group vs others)." else "mean CRISPR score.")
     }
     n_conn <- length(setdiff(unique(c(go_path_edges()$parent, go_path_edges()$child)), hl$ID))
     tags$div(
@@ -1109,7 +1205,7 @@ server <- function(input, output, session) {
         class = "d-flex gap-4 flex-wrap",
         tags$span(tags$strong(nrow(res)), " significant terms"),
         tags$span(tags$strong(nrow(hl)), " highlighted"),
-        tags$span(tags$strong(n_conn), " ancestor terms on the paths"),
+        if (isTRUE(input$go_paths)) tags$span(tags$strong(n_conn), " ancestor terms on the paths"),
         if (length(go_search_terms()) > 0) tags$span(tags$strong(length(go_search_terms())), " search matches")
       ),
       tags$p(class = "small text-muted mb-0",
@@ -1218,7 +1314,9 @@ server <- function(input, output, session) {
   # -- Reset -------------------------------------------------------------------
 
   observeEvent(input$reset, {
+    updateSelectInput(session, "group_by", selected = DEFAULT_GROUPING)
     updateSelectInput(session, "cancer", selected = DEFAULT_CANCER)
+    updateCheckboxInput(session, "excl_ce", value = FALSE)
     updateSelectizeInput(session, "gene", selected = DEFAULT_GENE)
     updateCheckboxInput(session, "overlay", value = TRUE)
     updateRadioButtons(session, "rank_by", selected = DEFAULT_RANK)

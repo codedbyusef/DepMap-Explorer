@@ -73,7 +73,10 @@ suppressPackageStartupMessages({
 })
 
 OUT_DIR <- "data"
-MIN_LINEAGE_N <- 5
+MIN_GROUP_N <- 5
+HIST_COL <- "histology"
+KIDNEY_LINEAGE <- "Kidney"
+CC_COLS <- c("OncotreeSubtype", "PatientSubtypeFeatures", "ModelSubtypeFeatures", "CellosaurusNCItDisease")
 GO_D_CUT <- -0.5
 GO_Q_CUT <- 0.05
 GO_MIN_HITS <- 2
@@ -92,10 +95,13 @@ CHUNK <- 100000
 ARGS <- commandArgs(trailingOnly = TRUE)
 GO_ONLY <- "go" %in% ARGS
 EFFECTS_ONLY <- "effects" %in% ARGS
-RAW_DIR <- setdiff(ARGS, c("go", "effects"))[1]
+HIST_ONLY <- "histology" %in% ARGS
+RAW_DIR <- setdiff(ARGS, c("go", "effects", "histology"))[1]
 if (!GO_ONLY && !EFFECTS_ONLY && (is.na(RAW_DIR) || !dir.exists(RAW_DIR))) {
-  stop("Usage: Rscript preprocess.R <raw_dir>   (or: Rscript preprocess.R effects | go)", call. = FALSE)
+  stop("Usage: Rscript preprocess.R <raw_dir>   (or: Rscript preprocess.R effects | go | histology <raw_dir>)", call. = FALSE)
 }
+RUN_RAW <- !GO_ONLY && !EFFECTS_ONLY && !HIST_ONLY
+RUN_LINEAGE <- !GO_ONLY && !HIST_ONLY
 raw <- function(f) {
   p <- file.path(RAW_DIR, f)
   if (!file.exists(p)) stop("Missing ", p, call. = FALSE)
@@ -151,7 +157,51 @@ write_sorted <- function(df, file) {
                   format(nrow(df), big.mark = ","), file.size(out(file)) / 1e6))
 }
 
-if (!GO_ONLY && !EFFECTS_ONLY) {
+histology_labels <- function(model_csv, crispr_ids) {
+  hdr <- names(data.table::fread(model_csv, nrows = 0))
+  cc_cols <- intersect(CC_COLS, hdr)
+  m <- data.table::fread(model_csv, select = c("ModelID", "OncotreeLineage", "OncotreePrimaryDisease", cc_cols))
+  m <- as_tibble(m)
+  clear_cell <- Reduce(`|`, lapply(cc_cols, function(col) {
+    grepl("clear[ _]cell", m[[col]], ignore.case = TRUE)
+  }))
+  other_kidney <- m$OncotreeLineage == KIDNEY_LINEAGE &
+    !m$OncotreePrimaryDisease %in% c("Rhabdoid Cancer", "Wilms' Tumor", "Non-Cancerous")
+  m %>%
+    transmute(
+      depmap_id = ModelID,
+      histology = case_when(
+        !depmap_id %in% crispr_ids ~ NA_character_,
+        OncotreePrimaryDisease == "Non-Cancerous" ~ NA_character_,
+        other_kidney & clear_cell ~ "Kidney ccRCC",
+        other_kidney ~ "Kidney non-ccRCC",
+        TRUE ~ OncotreePrimaryDisease
+      )
+    ) %>%
+    distinct(depmap_id, .keep_all = TRUE)
+}
+
+add_histology <- function(meta) {
+  ids <- open_dataset(out("crispr.parquet")) %>% select(depmap_id) %>% distinct() %>% collect() %>% pull(depmap_id)
+  lab <- histology_labels(raw("Model.csv"), ids)
+  meta %>%
+    select(-any_of(HIST_COL)) %>%
+    left_join(lab, by = "depmap_id")
+}
+
+write_common_essentials <- function() {
+  f <- file.path(RAW_DIR, "CRISPRInferredCommonEssentials.csv")
+  if (!file.exists(f)) {
+    message("  CRISPRInferredCommonEssentials.csv not found, skipping common_essentials.parquet")
+    return(invisible(NULL))
+  }
+  ce <- data.table::fread(f, header = TRUE)
+  genes <- sort(unique(sub(" \\(.*$", "", trimws(ce[[1]]))))
+  write_parquet(tibble(gene_name = genes), out("common_essentials.parquet"), compression = "zstd")
+  message(sprintf("  common_essentials.parquet: %d genes", length(genes)))
+}
+
+if (RUN_RAW) {
   # -- Raw tables ---------------------------------------------------------------
   message("CRISPR gene effects")
   write_wide_sorted("CRISPRGeneEffect.csv", "dependency", "crispr.parquet")
@@ -163,8 +213,10 @@ if (!GO_ONLY && !EFFECTS_ONLY) {
     transmute(depmap_id = ModelID, cell_line_name = CellLineName,
               primary_disease = OncotreePrimaryDisease, lineage = OncotreeLineage) %>%
     distinct(depmap_id, .keep_all = TRUE)
+  meta <- add_histology(meta)
   write_parquet(meta, out("meta.parquet"), compression = "zstd")
   message(sprintf("  meta.parquet: %d rows", nrow(meta)))
+  write_common_essentials()
 
   message("Mutation calls")
   # The release file lists coding variants only (moderate and high impact), so
@@ -184,34 +236,27 @@ if (!GO_ONLY && !EFFECTS_ONLY) {
   invisible(gc())
 }
 
-# -- Gene scores and lineage vs rest effect sizes ---------------------------------
+if (HIST_ONLY) {
+  message("Histology labels")
+  meta <- read_parquet(out("meta.parquet"))
+  meta <- add_histology(meta)
+  write_parquet(meta, out("meta.parquet"), compression = "zstd")
+  write_common_essentials()
+}
+
+# -- Gene scores and group vs rest effect sizes ----------------------------------
 # data.table keeps the ~20M-row CRISPR table well inside the memory cap.
-if (!GO_ONLY) {
-  message("Gene scores and lineage effect sizes")
-  meta_lin <- data.table::as.data.table(
-    read_parquet(out("meta.parquet"), col_select = c("depmap_id", "lineage"))
-  )[!is.na(lineage)]
-  d <- data.table::as.data.table(read_parquet(out("crispr.parquet")))
-
-  # Pan-cancer dependency scores over every line with CRISPR data (as the app's
-  # All Cancer Types view).
-  pan <- d[, .(n = .N, mean_effect = mean(dependency), median_effect = median(dependency),
-               frac_dependent = mean(dependency <= DEP_CUT)), by = gene_name]
-  pan <- arrange(as_tibble(pan), gene_name)
-  write_parquet(pan, out("pan_effects.parquet"), compression = "zstd")
-  message(sprintf("  pan_effects.parquet: %s rows", format(nrow(pan), big.mark = ",")))
-
-  d <- d[meta_lin, on = "depmap_id", nomatch = NULL]
+group_effects <- function(d, key) {
+  d <- d[key, on = "depmap_id", nomatch = NULL]
   totals <- d[, .(n_all = .N, s_all = sum(dependency), ss_all = sum(dependency^2)), by = gene_name]
-  by_lin <- d[, .(n_lineage = .N, s1 = sum(dependency), ss1 = sum(dependency^2),
+  by_grp <- d[, .(n_lineage = .N, s1 = sum(dependency), ss1 = sum(dependency^2),
                   median_effect = median(dependency),
                   frac_dependent = mean(dependency <= DEP_CUT)),
-              by = .(gene_name, lineage)]
+              by = .(gene_name, grp)]
   rm(d)
   invisible(gc())
-
-  eff <- as_tibble(by_lin) %>%
-    filter(n_lineage >= MIN_LINEAGE_N) %>%
+  as_tibble(by_grp) %>%
+    filter(n_lineage >= MIN_GROUP_N) %>%
     inner_join(as_tibble(totals), by = "gene_name") %>%
     mutate(
       n_other = n_all - n_lineage,
@@ -228,159 +273,204 @@ if (!GO_ONLY) {
       mean_effect = m1
     ) %>%
     filter(is.finite(cohen_d), is.finite(p)) %>%
-    group_by(lineage) %>%
+    group_by(grp) %>%
     mutate(q = p.adjust(p, method = "BH")) %>%
     ungroup() %>%
-    select(gene_name, lineage, n_lineage, n_other, cohen_d, p, q,
+    select(gene_name, grp, n_lineage, n_other, cohen_d, p, q,
            mean_effect, median_effect, frac_dependent) %>%
-    arrange(lineage, gene_name)
-  rm(by_lin, totals)
-  write_parquet(eff, out("lineage_effects.parquet"), compression = "zstd")
-  message(sprintf("  lineage_effects.parquet: %s rows", format(nrow(eff), big.mark = ",")))
+    arrange(grp, gene_name)
+}
 
-  # Spot check against the reference figure (kidney: VHL ~ 1.7, TP53 ~ 1.3).
-  message("Kidney spot check (Cohen's d, q, mean score):")
-  print(as.data.frame(
-    eff %>% filter(lineage == "Kidney", gene_name %in% c("VHL", "TP53", "MCL1", "PTEN", "GPX4", "BCL2L1")) %>%
-      mutate(cohen_d = round(cohen_d, 2), q = signif(q, 2), mean_effect = round(mean_effect, 2)) %>%
-      select(gene_name, n_lineage, n_other, cohen_d, q, mean_effect)
-  ))
-} else {
+meta_cols <- names(read_parquet(out("meta.parquet"), as_data_frame = FALSE))
+HAS_HIST <- HIST_COL %in% meta_cols
+RUN_HIST <- !GO_ONLY && HAS_HIST
+
+if (RUN_LINEAGE || RUN_HIST) {
+  message("Gene scores and group effect sizes")
+  meta_all <- data.table::as.data.table(
+    read_parquet(out("meta.parquet"), col_select = c("depmap_id", "lineage", if (HAS_HIST) HIST_COL))
+  )
+  d <- data.table::as.data.table(read_parquet(out("crispr.parquet")))
+
+  if (RUN_LINEAGE) {
+    pan <- d[, .(n = .N, mean_effect = mean(dependency), median_effect = median(dependency),
+                 frac_dependent = mean(dependency <= DEP_CUT)), by = gene_name]
+    pan <- arrange(as_tibble(pan), gene_name)
+    write_parquet(pan, out("pan_effects.parquet"), compression = "zstd")
+    message(sprintf("  pan_effects.parquet: %s rows", format(nrow(pan), big.mark = ",")))
+
+    key <- meta_all[!is.na(lineage), .(depmap_id, grp = lineage)]
+    eff <- group_effects(d, key) %>% rename(lineage = grp)
+    write_parquet(eff, out("lineage_effects.parquet"), compression = "zstd")
+    message(sprintf("  lineage_effects.parquet: %s rows", format(nrow(eff), big.mark = ",")))
+
+    message("Kidney spot check (Cohen's d, q, mean score):")
+    print(as.data.frame(
+      eff %>% filter(lineage == "Kidney", gene_name %in% c("VHL", "TP53", "MCL1", "PTEN", "GPX4", "BCL2L1")) %>%
+        mutate(cohen_d = round(cohen_d, 2), q = signif(q, 2), mean_effect = round(mean_effect, 2)) %>%
+        select(gene_name, n_lineage, n_other, cohen_d, q, mean_effect)
+    ))
+  }
+
+  if (RUN_HIST) {
+    key <- meta_all[!is.na(get(HIST_COL)), .(depmap_id, grp = get(HIST_COL))]
+    heff <- group_effects(d, key) %>% rename(histology = grp)
+    write_parquet(heff, out("histology_effects.parquet"), compression = "zstd")
+    message(sprintf("  histology_effects.parquet: %s rows", format(nrow(heff), big.mark = ",")))
+    counts <- key[, .N, by = grp][order(grp)]
+    message("Histology group sizes (lines with CRISPR data):")
+    print(as.data.frame(counts), row.names = FALSE)
+  }
+  rm(d)
+  invisible(gc())
+}
+if (!RUN_LINEAGE) {
   eff <- read_parquet(out("lineage_effects.parquet"))
   pan <- read_parquet(out("pan_effects.parquet"))
 }
+if (file.exists(out("histology_effects.parquet"))) {
+  heff <- read_parquet(out("histology_effects.parquet"))
+} else {
+  heff <- NULL
+}
 
 # -- GO annotation, hierarchy and layout -----------------------------------------
-message("GO annotation (BP + CC)")
-suppressPackageStartupMessages({
-  library(org.Hs.eg.db)  # masks dplyr::select; use dplyr::select below
-  library(GO.db)
-})
-
 universe <- sort(unique(eff$gene_name))
 N <- length(universe)
-# GOALL returns one row per gene x term x evidence code, so query in gene
-# chunks and drop duplicates as we go to keep peak memory low.
-go_map <- lapply(split(universe, ceiling(seq_along(universe) / 1000)), function(keys) {
-  suppressMessages(AnnotationDbi::select(
-    org.Hs.eg.db, keys = keys, keytype = "SYMBOL", columns = c("GOALL", "ONTOLOGYALL")
-  )) %>%
-    filter(ONTOLOGYALL %in% ONTOLOGIES, !is.na(GOALL)) %>%
-    distinct(gene_name = SYMBOL, ontology = ONTOLOGYALL, ID = GOALL)
-}) %>%
-  bind_rows() %>%
-  arrange(gene_name, ontology, ID)
-invisible(gc())
-write_parquet(go_map, out("gene_go.parquet"), compression = "zstd", chunk_size = CHUNK)
-message(sprintf("  gene_go.parquet: %s rows", format(nrow(go_map), big.mark = ",")))
+if (HIST_ONLY) {
+  message("GO annotation from gene_go.parquet")
+  go_map <- read_parquet(out("gene_go.parquet"))
+} else {
+  message("GO annotation (BP + CC)")
+  suppressPackageStartupMessages({
+    library(org.Hs.eg.db)  # masks dplyr::select; use dplyr::select below
+    library(GO.db)
+  })
+  # GOALL returns one row per gene x term x evidence code, so query in gene
+  # chunks and drop duplicates as we go to keep peak memory low.
+  go_map <- lapply(split(universe, ceiling(seq_along(universe) / 1000)), function(keys) {
+    suppressMessages(AnnotationDbi::select(
+      org.Hs.eg.db, keys = keys, keytype = "SYMBOL", columns = c("GOALL", "ONTOLOGYALL")
+    )) %>%
+      filter(ONTOLOGYALL %in% ONTOLOGIES, !is.na(GOALL)) %>%
+      distinct(gene_name = SYMBOL, ontology = ONTOLOGYALL, ID = GOALL)
+  }) %>%
+    bind_rows() %>%
+    arrange(gene_name, ontology, ID)
+  invisible(gc())
+  write_parquet(go_map, out("gene_go.parquet"), compression = "zstd", chunk_size = CHUNK)
+  message(sprintf("  gene_go.parquet: %s rows", format(nrow(go_map), big.mark = ",")))
+}
 
 # Genes per term, by ontology (all sizes; filtered per method below).
 term_sets <- lapply(setNames(ONTOLOGIES, ONTOLOGIES), function(o) {
   m <- go_map[go_map$ontology == o, ]
   split(m$gene_name, m$ID)
 })
-death_terms <- c(CELL_DEATH_ROOT, GOBPOFFSPRING[[CELL_DEATH_ROOT]])
+if (!HIST_ONLY) death_terms <- c(CELL_DEATH_ROOT, GOBPOFFSPRING[[CELL_DEATH_ROOT]])
 
-# Radial layout of one ontology. See the header for the method.
-build_layout <- function(onto) {
-  pmap <- as.list(if (onto == "BP") GOBPPARENTS else GOCCPARENTS)
-  edges <- tibble(
-    child = rep(names(pmap), lengths(pmap)),
-    parent = unlist(pmap, use.names = FALSE),
-    relation = unlist(lapply(pmap, names), use.names = FALSE)
-  ) %>%
-    filter(relation %in% c("isa", "part of"), parent != "all") %>%
-    distinct()
-  root <- GO_ROOTS[[onto]]
-
-  # Longest path from the root, by relaxation (values only grow; stops on a DAG).
-  ids <- unique(c(root, edges$child, edges$parent))
-  depth <- setNames(rep(NA_integer_, length(ids)), ids)
-  depth[root] <- 0L
-  repeat {
-    pd <- depth[edges$parent] + 1L
-    ok <- !is.na(pd)
-    nd <- tapply(pd[ok], edges$child[ok], max)
-    cur <- depth[names(nd)]
-    upd <- is.na(cur) | nd > cur
-    if (!any(upd)) break
-    depth[names(nd)[upd]] <- as.integer(nd[upd])
-  }
-  depth <- depth[!is.na(depth)]
-  edges <- filter(edges, child %in% names(depth), parent %in% names(depth))
-
-  # Spanning tree: one parent at depth - 1 per term (is_a preferred).
-  span <- edges %>%
-    filter(depth[parent] == depth[child] - 1L) %>%
-    arrange(child, relation != "isa", parent) %>%
-    distinct(child, .keep_all = TRUE)
-  nodes <- tibble(ID = names(depth), depth = unname(depth)) %>%
-    left_join(dplyr::select(span, ID = child, parent), by = "ID") %>%
-    arrange(depth, parent, ID)
-
-  # Leaves under each term in the spanning tree (bottom up).
-  leaves <- setNames(numeric(nrow(nodes)), nodes$ID)
-  for (dd in sort(unique(nodes$depth), decreasing = TRUE)) {
-    at <- nodes[nodes$depth == dd, ]
-    lv <- leaves[at$ID]
-    lv[lv == 0] <- 1
-    leaves[at$ID] <- lv
-    has <- !is.na(at$parent)
-    if (any(has)) {
-      s <- tapply(lv[has], at$parent[has], sum)
-      leaves[names(s)] <- leaves[names(s)] + s
-    }
-  }
-
-  # Angular wedges (top down), proportional to leaves.
-  start <- setNames(rep(NA_real_, nrow(nodes)), nodes$ID)
-  width <- start
-  start[root] <- 0
-  width[root] <- 2 * pi
-  for (dd in sort(unique(nodes$depth))[-1]) {
-    at <- nodes[nodes$depth == dd, ]
-    lv <- leaves[at$ID]
-    offset <- ave(lv, at$parent, FUN = function(v) cumsum(v) - v)
-    pw <- width[at$parent] / leaves[at$parent]
-    start[at$ID] <- start[at$parent] + offset * pw
-    width[at$ID] <- lv * pw
-  }
-  theta <- start + width / 2
-
-  # Middle rings hold ~4000 terms each, so neighbours along a ring alternate
-  # between three sub-rings (depth -0.3, 0, +0.3) to spread them out.
-  nodes$theta <- unname(theta[nodes$ID])
-  nodes <- nodes %>%
-    group_by(depth) %>%
-    mutate(radius = depth + 0.3 * ((rank(theta, ties.method = "first") %% 3) - 1) * (depth > 1)) %>%
-    ungroup()
-
-  n_genes <- lengths(term_sets[[onto]])
-  terms <- nodes %>%
-    mutate(
-      ontology = onto,
-      term = unname(AnnotationDbi::Term(ID)),
-      x = radius * cos(theta),
-      y = radius * sin(theta),
-      n_genes = as.integer(coalesce(unname(n_genes[ID]), 0L)),
-      in_cell_death = onto == "BP" & ID %in% death_terms
+if (!HIST_ONLY) {
+  # Radial layout of one ontology. See the header for the method.
+  build_layout <- function(onto) {
+    pmap <- as.list(if (onto == "BP") GOBPPARENTS else GOCCPARENTS)
+    edges <- tibble(
+      child = rep(names(pmap), lengths(pmap)),
+      parent = unlist(pmap, use.names = FALSE),
+      relation = unlist(lapply(pmap, names), use.names = FALSE)
     ) %>%
-    dplyr::select(ontology, ID, term, depth, x, y, n_genes, in_cell_death)
-  edges <- edges %>%
-    mutate(ontology = onto, relation = ifelse(relation == "isa", "is_a", "part_of")) %>%
-    dplyr::select(ontology, child, parent, relation)
-  list(terms = terms, edges = edges)
-}
+      filter(relation %in% c("isa", "part of"), parent != "all") %>%
+      distinct()
+    root <- GO_ROOTS[[onto]]
 
-message("GO hierarchy layout")
-layouts <- lapply(ONTOLOGIES, build_layout)
-go_terms <- bind_rows(lapply(layouts, `[[`, "terms"))
-go_edges <- bind_rows(lapply(layouts, `[[`, "edges"))
-write_parquet(go_terms, out("go_terms.parquet"), compression = "zstd")
-write_parquet(go_edges, out("go_edges.parquet"), compression = "zstd")
-message(sprintf("  go_terms.parquet: %s terms (%s)", format(nrow(go_terms), big.mark = ","),
-                paste(names(table(go_terms$ontology)), table(go_terms$ontology), collapse = ", ")))
-message(sprintf("  go_edges.parquet: %s edges", format(nrow(go_edges), big.mark = ",")))
+    # Longest path from the root, by relaxation (values only grow; stops on a DAG).
+    ids <- unique(c(root, edges$child, edges$parent))
+    depth <- setNames(rep(NA_integer_, length(ids)), ids)
+    depth[root] <- 0L
+    repeat {
+      pd <- depth[edges$parent] + 1L
+      ok <- !is.na(pd)
+      nd <- tapply(pd[ok], edges$child[ok], max)
+      cur <- depth[names(nd)]
+      upd <- is.na(cur) | nd > cur
+      if (!any(upd)) break
+      depth[names(nd)[upd]] <- as.integer(nd[upd])
+    }
+    depth <- depth[!is.na(depth)]
+    edges <- filter(edges, child %in% names(depth), parent %in% names(depth))
+
+    # Spanning tree: one parent at depth - 1 per term (is_a preferred).
+    span <- edges %>%
+      filter(depth[parent] == depth[child] - 1L) %>%
+      arrange(child, relation != "isa", parent) %>%
+      distinct(child, .keep_all = TRUE)
+    nodes <- tibble(ID = names(depth), depth = unname(depth)) %>%
+      left_join(dplyr::select(span, ID = child, parent), by = "ID") %>%
+      arrange(depth, parent, ID)
+
+    # Leaves under each term in the spanning tree (bottom up).
+    leaves <- setNames(numeric(nrow(nodes)), nodes$ID)
+    for (dd in sort(unique(nodes$depth), decreasing = TRUE)) {
+      at <- nodes[nodes$depth == dd, ]
+      lv <- leaves[at$ID]
+      lv[lv == 0] <- 1
+      leaves[at$ID] <- lv
+      has <- !is.na(at$parent)
+      if (any(has)) {
+        s <- tapply(lv[has], at$parent[has], sum)
+        leaves[names(s)] <- leaves[names(s)] + s
+      }
+    }
+
+    # Angular wedges (top down), proportional to leaves.
+    start <- setNames(rep(NA_real_, nrow(nodes)), nodes$ID)
+    width <- start
+    start[root] <- 0
+    width[root] <- 2 * pi
+    for (dd in sort(unique(nodes$depth))[-1]) {
+      at <- nodes[nodes$depth == dd, ]
+      lv <- leaves[at$ID]
+      offset <- ave(lv, at$parent, FUN = function(v) cumsum(v) - v)
+      pw <- width[at$parent] / leaves[at$parent]
+      start[at$ID] <- start[at$parent] + offset * pw
+      width[at$ID] <- lv * pw
+    }
+    theta <- start + width / 2
+
+    # Middle rings hold ~4000 terms each, so neighbours along a ring alternate
+    # between three sub-rings (depth -0.3, 0, +0.3) to spread them out.
+    nodes$theta <- unname(theta[nodes$ID])
+    nodes <- nodes %>%
+      group_by(depth) %>%
+      mutate(radius = depth + 0.3 * ((rank(theta, ties.method = "first") %% 3) - 1) * (depth > 1)) %>%
+      ungroup()
+
+    n_genes <- lengths(term_sets[[onto]])
+    terms <- nodes %>%
+      mutate(
+        ontology = onto,
+        term = unname(AnnotationDbi::Term(ID)),
+        x = radius * cos(theta),
+        y = radius * sin(theta),
+        n_genes = as.integer(coalesce(unname(n_genes[ID]), 0L)),
+        in_cell_death = onto == "BP" & ID %in% death_terms
+      ) %>%
+      dplyr::select(ontology, ID, term, depth, x, y, n_genes, in_cell_death)
+    edges <- edges %>%
+      mutate(ontology = onto, relation = ifelse(relation == "isa", "is_a", "part_of")) %>%
+      dplyr::select(ontology, child, parent, relation)
+    list(terms = terms, edges = edges)
+  }
+
+  message("GO hierarchy layout")
+  layouts <- lapply(ONTOLOGIES, build_layout)
+  go_terms <- bind_rows(lapply(layouts, `[[`, "terms"))
+  go_edges <- bind_rows(lapply(layouts, `[[`, "edges"))
+  write_parquet(go_terms, out("go_terms.parquet"), compression = "zstd")
+  write_parquet(go_edges, out("go_edges.parquet"), compression = "zstd")
+  message(sprintf("  go_terms.parquet: %s terms (%s)", format(nrow(go_terms), big.mark = ","),
+                  paste(names(table(go_terms$ontology)), table(go_terms$ontology), collapse = ", ")))
+  message(sprintf("  go_edges.parquet: %s edges", format(nrow(go_edges), big.mark = ",")))
+}
 
 # -- GO enrichment: ORA and GSEA ---------------------------------------------------
 suppressPackageStartupMessages(library(fgsea))
@@ -428,13 +518,13 @@ gsea_one <- function(stats, sets) {
   )
 }
 
-# Ranking statistic and ORA hit list for one lineage and metric.
-gene_ranking <- function(lin, metric) {
-  if (lin == ALL_KEY) {
+# Ranking statistic and ORA hit list for one group and metric.
+gene_ranking <- function(tab, grp, metric) {
+  if (grp == ALL_KEY) {
     return(list(stats = setNames(pan$mean_effect, pan$gene_name),
                 hits = pan$gene_name[pan$mean_effect <= DEP_CUT]))
   }
-  e <- eff[eff$lineage == lin, ]
+  e <- tab[tab$group == grp, ]
   if (metric == "specificity") {
     list(stats = setNames(e$cohen_d, e$gene_name),
          hits = e$gene_name[e$cohen_d <= GO_D_CUT & e$q < GO_Q_CUT])
@@ -444,47 +534,61 @@ gene_ranking <- function(lin, metric) {
   }
 }
 
-lineages <- sort(unique(eff$lineage))
-jobs <- bind_rows(
-  expand.grid(lineage = lineages, metric = c("specificity", "dependency"), stringsAsFactors = FALSE),
-  tibble(lineage = ALL_KEY, metric = "dependency")
-)
-
-message(sprintf("GO enrichment: %d lineage x metric jobs, ontologies %s",
-                nrow(jobs), paste(ONTOLOGIES, collapse = "/")))
-ora_all <- list()
-gsea_all <- list()
-t0 <- Sys.time()
-for (i in seq_len(nrow(jobs))) {
-  lin <- jobs$lineage[i]
-  metric <- jobs$metric[i]
-  rk <- gene_ranking(lin, metric)
-  for (o in ONTOLOGIES) {
-    key <- paste(lin, metric, o)
-    ora <- ora_one(rk$hits, ora_sets[[o]])
-    if (!is.null(ora)) ora_all[[key]] <- mutate(ora, lineage = lin, metric = metric, ontology = o)
-    gs <- gsea_one(rk$stats, gsea_sets[[o]])
-    if (nrow(gs) > 0) gsea_all[[key]] <- mutate(gs, lineage = lin, metric = metric, ontology = o)
+run_go <- function(tab, with_all) {
+  groups <- sort(unique(tab$group))
+  jobs <- expand.grid(group = groups, metric = c("specificity", "dependency"), stringsAsFactors = FALSE)
+  if (with_all) jobs <- bind_rows(jobs, tibble(group = ALL_KEY, metric = "dependency"))
+  message(sprintf("GO enrichment: %d group x metric jobs, ontologies %s",
+                  nrow(jobs), paste(ONTOLOGIES, collapse = "/")))
+  ora_all <- list()
+  gsea_all <- list()
+  t0 <- Sys.time()
+  for (i in seq_len(nrow(jobs))) {
+    grp <- jobs$group[i]
+    metric <- jobs$metric[i]
+    rk <- gene_ranking(tab, grp, metric)
+    for (o in ONTOLOGIES) {
+      key <- paste(grp, metric, o)
+      ora <- ora_one(rk$hits, ora_sets[[o]])
+      if (!is.null(ora)) ora_all[[key]] <- mutate(ora, group = grp, metric = metric, ontology = o)
+      gs <- gsea_one(rk$stats, gsea_sets[[o]])
+      if (nrow(gs) > 0) gsea_all[[key]] <- mutate(gs, group = grp, metric = metric, ontology = o)
+    }
+    message(sprintf("  [%d/%d] %s / %s: %d hits, %.0f s elapsed", i, nrow(jobs), grp, metric,
+                    length(rk$hits), as.numeric(difftime(Sys.time(), t0, units = "secs"))))
   }
-  message(sprintf("  [%d/%d] %s / %s: %d hits, %.0f s elapsed", i, nrow(jobs), lin, metric,
-                  length(rk$hits), as.numeric(difftime(Sys.time(), t0, units = "secs"))))
+  list(
+    ora = bind_rows(ora_all) %>%
+      dplyr::select(group, metric, ontology, ID, count, term_size, k, fold_enrichment, p, p.adjust, genes),
+    gsea = bind_rows(gsea_all) %>%
+      dplyr::select(group, metric, ontology, ID, size, NES, p, p.adjust, leading_edge)
+  )
 }
 
-go_ora <- bind_rows(ora_all) %>%
-  dplyr::select(lineage, metric, ontology, ID, count, term_size, k, fold_enrichment, p, p.adjust, genes)
-go_gsea <- bind_rows(gsea_all) %>%
-  dplyr::select(lineage, metric, ontology, ID, size, NES, p, p.adjust, leading_edge)
-write_parquet(go_ora, out("go_ora.parquet"), compression = "zstd")
-write_parquet(go_gsea, out("go_gsea.parquet"), compression = "zstd")
-message(sprintf("  go_ora.parquet: %s rows, %.1f MB", format(nrow(go_ora), big.mark = ","),
-                file.size(out("go_ora.parquet")) / 1e6))
-message(sprintf("  go_gsea.parquet: %s rows, %.1f MB", format(nrow(go_gsea), big.mark = ","),
-                file.size(out("go_gsea.parquet")) / 1e6))
+write_go <- function(res, col, suffix) {
+  ora_file <- paste0("go_ora", suffix, ".parquet")
+  gsea_file <- paste0("go_gsea", suffix, ".parquet")
+  go_ora <- dplyr::rename(res$ora, !!col := group)
+  go_gsea <- dplyr::rename(res$gsea, !!col := group)
+  write_parquet(go_ora, out(ora_file), compression = "zstd")
+  write_parquet(go_gsea, out(gsea_file), compression = "zstd")
+  message(sprintf("  %s: %s rows, %.1f MB", ora_file, format(nrow(go_ora), big.mark = ","),
+                  file.size(out(ora_file)) / 1e6))
+  message(sprintf("  %s: %s rows, %.1f MB", gsea_file, format(nrow(go_gsea), big.mark = ","),
+                  file.size(out(gsea_file)) / 1e6))
+  go_ora
+}
 
-# Regression check: the old go_enrichment.parquet held the specificity / BP /
-# cell-death terms with p.adjust < 0.05 (61 terms in 9 lineages on 24Q4).
-old <- go_ora %>%
-  filter(metric == "specificity", ontology == "BP", ID %in% death_terms, p.adjust < 0.05)
-message(sprintf("  Regression: %d specificity BP cell-death terms (p.adjust < 0.05) in %d lineages",
-                nrow(old), n_distinct(old$lineage)))
+if (!HIST_ONLY) {
+  res <- run_go(dplyr::rename(eff, group = lineage), with_all = TRUE)
+  go_ora <- write_go(res, "lineage", "")
+  old <- go_ora %>%
+    filter(metric == "specificity", ontology == "BP", ID %in% death_terms, p.adjust < 0.05)
+  message(sprintf("  Regression: %d specificity BP cell-death terms (p.adjust < 0.05) in %d lineages",
+                  nrow(old), n_distinct(old$lineage)))
+}
+if (!is.null(heff)) {
+  res <- run_go(dplyr::rename(heff, group = histology), with_all = FALSE)
+  invisible(write_go(res, "histology", "_histology"))
+}
 message("Done.")

@@ -51,3 +51,7 @@ These files are **derived data**, not the original DepMap files. They come from 
 ## Deploying
 
 The app stops at startup with a message if a file is missing. For shinyapps.io, run `Rscript get_data.R` on your machine just before `rsconnect::deployApp()` so the Parquet files go into the bundle. The bundle limit on the Free and Starter plans is 1 GB and these files take about 750 MB. This avoids a 470 MB download every time an idle instance restarts.
+
+## Histology files
+
+`Rscript preprocess.R histology <raw_dir>` adds a `histology` column to `meta.parquet` and writes `histology_effects.parquet`, `go_ora_histology.parquet`, `go_gsea_histology.parquet` (same schema as the lineage files, with a `histology` column) and `common_essentials.parquet` (gene_name). Not uploaded to any release.
