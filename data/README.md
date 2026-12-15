@@ -54,4 +54,4 @@ The app stops at startup with a message if a file is missing. For shinyapps.io, 
 
 ## Histology files
 
-`Rscript preprocess.R histology <raw_dir>` adds a `histology` column to `meta.parquet` and writes `histology_effects.parquet`, `go_ora_histology.parquet`, `go_gsea_histology.parquet` (same schema as the lineage files, with a `histology` column) and `common_essentials.parquet` (gene_name). Not uploaded to any release.
+`Rscript preprocess.R histology <raw_dir>` adds a `histology` column to `meta.parquet` and writes `histology_effects.parquet`, `go_ora_histology.parquet`, `go_gsea_histology.parquet` (same schema as the lineage files, with a `histology` column) and `common_essentials.parquet` (gene_name). Included in the `data-24Q4-v2` release.
