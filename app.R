@@ -70,7 +70,7 @@ DATA_DIR <- "data"
 # the gene more than other lineages do. Specificity needs a single lineage.
 RANK_CHOICES <- c(
   "Dependency score (mean CRISPR effect)" = "dependency",
-  "Cancer-type specificity (d vs other groups)" = "specificity"
+  "Cancer-type specificity (d, group − others)" = "specificity"
 )
 DEFAULT_RANK <- "dependency"
 MSG_SPECIFICITY_ALL <- paste(
@@ -324,7 +324,7 @@ ui <- page_sidebar(
         "The panel holds genes with experimental GO annotations (EXP, IDA, IMP, IGI, IEP) to six cell death pathways.",
         "Changing the pathways, effects, top N, group or ranking reselects the top panel genes and keeps any extra genes you added.",
         paste0("q-values: ", Q_TEST_LABEL, ", the same values as Gene Rankings. The sidebar's \"Rank genes by\""),
-        "switches between Cohen's d (specificity) and the mean CRISPR score (dependency)."
+        "switches between Cohen's d, group − others (specificity) and the mean CRISPR score (dependency)."
       ),
       downloadButton("dl_dep_png", "Download PNG", class = "btn-sm mb-2"),
       withSpinner(plotOutput("dep_plot", height = "auto"), color = "#c9a86a")
@@ -334,29 +334,19 @@ ui <- page_sidebar(
       "Distribution",
       conditionalPanel(
         condition = "input.gene && input.gene !== ''",
-        downloadButton("dl_png", "Download PNG", class = "btn-sm mb-2")
+        downloadButton("dl_png", "Download PNG", class = "btn-sm mb-2"),
+        downloadButton("dl_csv", "Download cell line CSV", class = "btn-sm mb-2")
       ),
-      withSpinner(plotOutput("dist_plot", height = "520px"), color = "#c9a86a")
-    ),
-
-    nav_panel(
-      "Cell Line Table",
-      conditionalPanel(
-        condition = "input.gene && input.gene !== ''",
-        downloadButton("dl_csv", "Download CSV", class = "btn-sm mb-2")
-      ),
-      withSpinner(DTOutput("cell_table"), color = "#c9a86a")
-    ),
-
-    nav_panel(
-      "Summary Statistics",
-      withSpinner(tableOutput("stats_table"), color = "#c9a86a"),
-      uiOutput("stats_text")
-    ),
-
-    nav_panel(
-      "Gene Summary",
-      withSpinner(uiOutput("gene_summary"), color = "#c9a86a")
+      withSpinner(plotOutput("dist_plot", height = "520px"), color = "#c9a86a"),
+      layout_columns(
+        col_widths = c(6, 6),
+        tags$div(
+          tags$h6("Summary statistics"),
+          withSpinner(tableOutput("stats_table"), color = "#c9a86a"),
+          uiOutput("stats_text")
+        ),
+        withSpinner(uiOutput("gene_summary"), color = "#c9a86a")
+      )
     ),
 
     nav_panel(
@@ -566,7 +556,7 @@ server <- function(input, output, session) {
         "Not enough WT or altered lines for a statistical comparison."
       } else {
         sprintf(
-          "%s = %s    Cohen's d = %.2f    (WT n = %d, altered n = %d)",
+          "%s = %s    Cohen's d (altered − WT; positive = WT more dependent) = %.2f\nWT n = %d, altered n = %d",
           P_ALT_LABEL, format_p(cmp$p), cmp$d, cmp$n_wt, cmp$n_alt
         )
       }
@@ -606,8 +596,6 @@ server <- function(input, output, session) {
     }
   )
 
-  # -- Tab 2: cell line table --------------------------------------------------
-
   table_df <- reactive({
     cohort() %>%
       transmute(
@@ -620,19 +608,6 @@ server <- function(input, output, session) {
         Histology = histology
       ) %>%
       arrange(`CRISPR Gene Effect`)
-  })
-
-  output$cell_table <- renderDT({
-    datatable(
-      table_df(),
-      rownames = FALSE,
-      filter = "top",
-      options = list(pageLength = 15, scrollX = TRUE)
-    ) %>%
-      formatStyle(
-        "CRISPR Gene Effect",
-        color = styleInterval(c(ESSENTIAL_CUT, 0), c(COL_ESSENTIAL, COL_NEUTRAL, COL_GROWTH))
-      )
   })
 
   output$dl_csv <- downloadHandler(
@@ -672,7 +647,7 @@ server <- function(input, output, session) {
       class = "mt-3",
       tags$p(
         tags$strong(paste0(P_ALT_LABEL, " = ")), format_p(cmp$p), tags$br(),
-        tags$strong("Cohen's d = "), sprintf("%.2f", cmp$d), tags$br(),
+        tags$strong("Cohen's d (altered − WT; positive = WT more dependent) = "), sprintf("%.2f", cmp$d), tags$br(),
         tags$strong("Lines: "), sprintf("WT n = %d, altered n = %d", cmp$n_wt, cmp$n_alt)
       )
     )
@@ -750,11 +725,11 @@ server <- function(input, output, session) {
       `Mean effect` = round(df$mean_effect, 3),
       `Median effect` = round(df$median_effect, 3),
       `% lines dependent` = round(100 * df$frac_dependent, 1),
-      `Cohen's d` = round(df$cohen_d, 3),
+      `Cohen's d (group − others; negative = group more dependent)` = round(df$cohen_d, 3),
       `q (Welch, BH)` = signif(df$q, 3),
       `Cell lines` = df$n
     )
-    if (input$cancer == ALL_CANCER) out <- select(out, -`Cohen's d`, -`q (Welch, BH)`)
+    if (input$cancer == ALL_CANCER) out <- select(out, -starts_with("Cohen's d"), -`q (Welch, BH)`)
     out
   })
 
@@ -763,7 +738,7 @@ server <- function(input, output, session) {
     metric <- input$rank_by
     top <- head(df, input$rank_label_n)
     sel <- df[df$gene_name %in% input$gene, ]
-    y_lab <- if (metric == "dependency") "Mean CRISPR gene effect" else paste("Cohen's d vs", OTHER_TEXT[[gcol()]])
+    y_lab <- if (metric == "dependency") "Mean CRISPR gene effect" else paste("Cohen's d, group −", OTHER_TEXT[[gcol()]], "(negative = group more dependent)")
     p <- ggplot(df, aes(x = rank, y = score)) +
       geom_hline(yintercept = if (metric == "dependency") c(ESSENTIAL_CUT, 0) else 0,
                  linetype = "dashed", colour = "#5b6470") +
@@ -927,7 +902,7 @@ server <- function(input, output, session) {
     } else {
       subtitle <- "Negative d: group more dependent than the others.\nOutlined points: q < 0.05"
       x_lab <- sprintf(
-        "Cohen's d, %s (n=%d) vs all %s (n=%s)",
+        "Cohen's d, %s (n=%d) − all %s (n=%s); negative = group more dependent",
         tolower(cohort_label()), max(df$n_lineage), OTHER_TEXT[[gcol()]], format(max(df$n_other), big.mark = ",")
       )
       x_scale <- scale_x_continuous(breaks = seq(-2, 3, by = 0.5))
@@ -1222,7 +1197,7 @@ server <- function(input, output, session) {
     metric <- input$rank_by
     test <- if (input$go_method == "ora") {
       hits <- if (metric == "specificity") {
-        "genes with Cohen's d <= -0.5 and q < 0.05 (group vs others)"
+        "genes with Cohen's d (group − others) <= -0.5 and q < 0.05"
       } else {
         "genes with mean CRISPR score <= -0.5"
       }
@@ -1230,7 +1205,7 @@ server <- function(input, output, session) {
             "against all screened genes.")
     } else {
       paste("GSEA (fgsea) of all genes ranked by",
-            if (metric == "specificity") "Cohen's d (group vs others)." else "mean CRISPR score.")
+            if (metric == "specificity") "Cohen's d (group − others; negative = group more dependent)." else "mean CRISPR score.")
     }
     n_conn <- length(setdiff(unique(c(go_path_edges()$parent, go_path_edges()$child)), hl$ID))
     tags$div(
