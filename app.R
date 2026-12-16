@@ -81,31 +81,45 @@ MSG_SPECIFICITY_ALL <- paste(
 GO_ONTOLOGIES <- c("Biological Process" = "BP", "Cellular Component" = "CC")
 CELL_DEATH_ROOT <- "GO:0008219"
 
-# Cell death gene panel for the Dependency Plot tab. Roles follow the project
-# figure: death suppressors, executioners, and growth suppressors / other.
-# Colours are lightened from the figure so they read on the dark background.
-ROLE_COLOURS <- c(
-  "death suppressor" = "#4da3e0",
-  "executioner" = "#b8b4aa",
-  "growth suppressor / other" = "#f0a030",
+EFFECT_COLOURS <- c(
+  "promotes" = "#e05d5d",
+  "suppresses" = "#4da3e0",
+  "regulates" = "#b8b4aa",
+  "mixed" = "#f0a030",
   "added gene" = "#8f98a3"
 )
-# Role groups offered as presets. All are selected by default.
-PRESET_ROLES <- names(ROLE_COLOURS)[1:3]
-DEFAULT_ROLES <- PRESET_ROLES
-GENE_PANEL <- local({
-  roles <- PRESET_ROLES
-  data.frame(
-    gene_name = c(
-      "MCL1", "BCL2", "SLC7A11", "BCL2L1", "GPX4",
-      "CASP7", "APAF1", "MLKL", "CASP8", "BID", "RIPK3", "CASP1", "RIPK1", "BAX",
-      "BAK1", "GSDMD", "AIFM1", "CASP3", "CASP9", "PARP1",
-      "VHL", "TP53", "PTEN"
-    ),
-    role = roles[c(rep(1, 5), rep(2, 15), rep(3, 3))],
-    stringsAsFactors = FALSE
-  )
-})
+PANEL_EFFECTS <- c("promotes", "suppresses", "regulates")
+PANEL_FILE <- "cell_death_panel.csv"
+PANEL <- read.csv(PANEL_FILE, comment.char = "#", stringsAsFactors = FALSE)
+PANEL_INFO <- sub("^# ", "", grep("^#", readLines(PANEL_FILE, n = 20), value = TRUE))
+PATHWAYS <- unique(PANEL$pathway)
+PATHWAY_ABBR <- c(
+  "Intrinsic apoptosis" = "intr", "Extrinsic apoptosis" = "extr", "Anoikis" = "anoik",
+  "MOMP" = "MOMP", "Necroptosis" = "necr", "Ferroptosis" = "ferr"
+)
+DEFAULT_TOP_N <- 10
+
+panel_top_genes <- function(panel, pathways, effects, scores, n) {
+  p <- panel[panel$pathway %in% pathways & panel$effect %in% effects, c("gene_name", "pathway")]
+  p <- inner_join(p, scores, by = "gene_name")
+  p <- p[order(p$score), ]
+  unique(unlist(lapply(split(p$gene_name, p$pathway), head, n), use.names = FALSE))
+}
+
+panel_gene_info <- function(panel, genes, pathways) {
+  bind_rows(lapply(genes, function(g) {
+    rows <- panel[panel$gene_name == g, ]
+    if (any(rows$pathway %in% pathways)) rows <- rows[rows$pathway %in% pathways, ]
+    eff <- unique(rows$effect)
+    abbr <- PATHWAY_ABBR[rows$pathway]
+    abbr[is.na(abbr)] <- rows$pathway[is.na(abbr)]
+    tibble(
+      gene_name = g,
+      effect = if (length(eff) == 0) "added gene" else if (length(eff) == 1) eff else "mixed",
+      pathways = paste(abbr, collapse = ", ")
+    )
+  }))
+}
 
 pretty_label <- function(x) tools::toTitleCase(gsub("_", " ", x))
 
@@ -289,13 +303,17 @@ ui <- page_sidebar(
   ),
   navset_card_tab(
     id = "tabs",
+    footer = tags$small(class = "text-muted px-3", paste("Cell death panel:", paste(PANEL_INFO[1:4], collapse = "; "))),
 
     nav_panel(
       "Dependency Plot",
+      checkboxGroupInput("dep_pathways", "Pathways", choices = PATHWAYS, selected = PATHWAYS, inline = TRUE),
       checkboxGroupInput(
-        "dep_roles", "Gene groups",
-        choices = PRESET_ROLES, selected = DEFAULT_ROLES, inline = TRUE
+        "dep_effect", "Effect on cell death (from GO positive / negative regulation terms)",
+        choices = PANEL_EFFECTS, selected = PANEL_EFFECTS, inline = TRUE
       ),
+      sliderInput("dep_top_n", "Top genes per pathway, by the sidebar ranking", min = 1, max = 50,
+                  value = DEFAULT_TOP_N, step = 1),
       selectizeInput(
         "dep_genes", "Genes on the plot",
         choices = NULL, multiple = TRUE, width = "100%",
@@ -303,7 +321,8 @@ ui <- page_sidebar(
       ),
       tags$p(
         class = "small text-muted",
-        "Ticking a group selects its genes and keeps any extra genes you added.",
+        "The panel holds genes with experimental GO annotations (EXP, IDA, IMP, IGI, IEP) to six cell death pathways.",
+        "Changing the pathways, effects, top N, group or ranking reselects the top panel genes and keeps any extra genes you added.",
         paste0("q-values: ", Q_TEST_LABEL, ", the same values as Gene Rankings. The sidebar's \"Rank genes by\""),
         "switches between Cohen's d (specificity) and the mean CRISPR score (dependency)."
       ),
@@ -822,21 +841,27 @@ server <- function(input, output, session) {
 
   # -- Dependency plot (cell death panel, lineage vs all others) ----------------
 
-  # Gene picker. Fill the choices once; ticking role groups rewrites the
-  # selection as (extra genes the user added) + (genes of the ticked groups).
   observe({
-    updateSelectizeInput(
-      session, "dep_genes", choices = DATA$genes, server = FALSE,
-      selected = GENE_PANEL$gene_name[GENE_PANEL$role %in% DEFAULT_ROLES]
-    )
+    updateSelectizeInput(session, "dep_genes", choices = DATA$genes, server = FALSE)
   })
 
-  observeEvent(input$dep_roles, ignoreNULL = FALSE, ignoreInit = TRUE, {
-    extra <- setdiff(isolate(input$dep_genes), GENE_PANEL$gene_name)
-    updateSelectizeInput(
-      session, "dep_genes",
-      selected = c(GENE_PANEL$gene_name[GENE_PANEL$role %in% input$dep_roles], extra)
-    )
+  rank_scores <- reactive({
+    cancer <- req(input$cancer)
+    metric <- req(input$rank_by)
+    if (cancer == ALL_CANCER) {
+      if (metric != "dependency") return(tibble(gene_name = character(), score = numeric()))
+      return(transmute(DATA$pan, gene_name, score = mean_effect))
+    }
+    tab <- DATA$effects[[gcol()]]
+    tab <- tab[tab$group == cancer, ]
+    tibble(gene_name = tab$gene_name, score = if (metric == "dependency") tab$mean_effect else tab$cohen_d)
+  })
+
+  observeEvent(list(input$dep_pathways, input$dep_effect, input$dep_top_n, rank_scores()), ignoreNULL = FALSE, {
+    extra <- setdiff(isolate(input$dep_genes), PANEL$gene_name)
+    top <- panel_top_genes(PANEL, input$dep_pathways, input$dep_effect, rank_scores(),
+                           if (is.null(input$dep_top_n)) DEFAULT_TOP_N else input$dep_top_n)
+    updateSelectizeInput(session, "dep_genes", selected = c(top, extra))
   })
 
   panel_effects <- reactive({
@@ -871,9 +896,7 @@ server <- function(input, output, session) {
         validate(need(any(df$tested), "No precomputed test for this group (groups need at least 5 cell lines)."))
       }
     }
-    df <- left_join(df, GENE_PANEL, by = "gene_name")
-    df$role[is.na(df$role)] <- "added gene"
-    df
+    left_join(df, panel_gene_info(PANEL, df$gene_name, input$dep_pathways), by = "gene_name")
   })
 
   dep_plot <- reactive({
@@ -883,10 +906,11 @@ server <- function(input, output, session) {
     df$value <- if (by_dependency) df$mean_lineage else df$cohen_d
     df$value[is.na(df$value)] <- 0
     df <- df[order(!df$tested & !all_types, df$value), ]
-    df$label <- ifelse(df$tested | all_types, df$gene_name, paste(df$gene_name, "(not tested)"))
+    df$label <- ifelse(nzchar(df$pathways), sprintf("%s [%s]", df$gene_name, df$pathways), df$gene_name)
+    df$label <- ifelse(df$tested | all_types, df$label, paste(df$label, "(not tested)"))
     df$gene_name <- factor(df$label, levels = df$label)
     df$sig <- !is.na(df$q) & df$q < 0.05
-    df$role <- droplevels(factor(df$role, levels = names(ROLE_COLOURS)))
+    df$role <- droplevels(factor(df$effect, levels = names(EFFECT_COLOURS)))
 
     if (by_dependency) {
       subtitle <- if (all_types) {
@@ -922,8 +946,8 @@ server <- function(input, output, session) {
       geom_point(data = df[!df$sig & (df$tested | all_types), ], aes(colour = role), size = 2.6) +
       geom_point(data = df[!df$tested & !all_types, ], colour = COL_NEUTRAL, shape = 1, size = 2.6) +
       geom_point(data = df[df$sig, ], aes(fill = role), shape = 21, colour = COL_FG, size = 4, stroke = 1) +
-      scale_colour_manual(values = ROLE_COLOURS, name = NULL) +
-      scale_fill_manual(values = ROLE_COLOURS, guide = "none") +
+      scale_colour_manual(values = EFFECT_COLOURS, name = NULL) +
+      scale_fill_manual(values = EFFECT_COLOURS, guide = "none") +
       x_scale +
       labs(
         title = paste("Dependency by gene:", cohort_label()),
@@ -937,7 +961,7 @@ server <- function(input, output, session) {
         panel.grid.major.x = element_line(colour = "#2a2e36"),
         panel.grid.major.y = element_blank(),
         axis.text.y = element_text(
-          colour = unname(ROLE_COLOURS[as.character(df$role)]),
+          colour = unname(EFFECT_COLOURS[as.character(df$role)]),
           face = ifelse(df$sig, "bold", "plain")
         ),
         legend.position = "inside",

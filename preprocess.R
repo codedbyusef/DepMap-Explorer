@@ -93,12 +93,99 @@ ALL_KEY <- "__all__"  # same as ALL_CANCER in app.R
 CHUNK <- 100000
 
 ARGS <- commandArgs(trailingOnly = TRUE)
+
+PANEL_FILE <- "cell_death_panel.csv"
+PANEL_EVIDENCE <- c("EXP", "IDA", "IMP", "IGI", "IEP")
+PANEL_EXCLUDE <- c("VHL", "TP53", "PTEN")
+PANEL_PATHWAYS <- c(
+  "Intrinsic apoptosis" = "GO:0097193",
+  "Extrinsic apoptosis" = "GO:0097191",
+  "Anoikis" = "GO:0043276",
+  "MOMP" = "GO:1902686",
+  "Necroptosis" = "GO:0070266",
+  "Ferroptosis" = "GO:0097707"
+)
+
+build_panel <- function() {
+  suppressPackageStartupMessages({
+    library(GO.db)
+    library(org.Hs.eg.db)
+  })
+  death <- read_parquet(file.path(OUT_DIR, "go_terms.parquet")) %>%
+    filter(ontology == "BP", in_cell_death) %>%
+    pull(ID)
+  ann <- AnnotationDbi::select(
+    org.Hs.eg.db, keys = AnnotationDbi::keys(org.Hs.eg.db, "SYMBOL"), keytype = "SYMBOL",
+    columns = c("GO", "EVIDENCE", "ONTOLOGY")
+  ) %>%
+    filter(ONTOLOGY == "BP", EVIDENCE %in% PANEL_EVIDENCE, GO %in% death, !SYMBOL %in% PANEL_EXCLUDE) %>%
+    distinct(gene_name = SYMBOL, GO, EVIDENCE)
+  offspring <- function(ids) unique(c(ids, unlist(AnnotationDbi::mget(ids, GOBPOFFSPRING, ifnotfound = NA), use.names = FALSE)))
+  reg_children <- function(ids, rel) {
+    ch <- AnnotationDbi::mget(ids, GOBPCHILDREN, ifnotfound = NA)
+    unique(unlist(lapply(ch, function(x) x[!is.na(x) & names(x) == rel]), use.names = FALSE))
+  }
+  rows <- lapply(names(PANEL_PATHWAYS), function(pw) {
+    terms <- intersect(offspring(PANEL_PATHWAYS[[pw]]), death)
+    pos <- intersect(offspring(reg_children(terms, "positively regulates")), death)
+    neg <- intersect(offspring(reg_children(terms, "negatively regulates")), death)
+    ann %>%
+      filter(GO %in% terms) %>%
+      group_by(gene_name) %>%
+      summarise(
+        has_pos = any(GO %in% pos), has_neg = any(GO %in% neg),
+        go_term = paste(sort(unique(GO)), collapse = ";"),
+        evidence_code = paste(sort(unique(EVIDENCE)), collapse = ";"),
+        .groups = "drop"
+      ) %>%
+      mutate(
+        pathway = pw,
+        effect = case_when(has_pos & !has_neg ~ "promotes", has_neg & !has_pos ~ "suppresses", TRUE ~ "regulates")
+      ) %>%
+      dplyr::select(gene_name, pathway, effect, go_term, evidence_code)
+  })
+  panel <- bind_rows(rows) %>% arrange(match(pathway, names(PANEL_PATHWAYS)), gene_name)
+  meta <- AnnotationDbi::metadata(org.Hs.eg.db)
+  mv <- function(n) meta$value[meta$name == n]
+  header <- c(
+    sprintf("# source: org.Hs.eg.db %s, direct GO BP annotations", as.character(packageVersion("org.Hs.eg.db"))),
+    sprintf("# GO release: %s (%s)", mv("GOSOURCEDATE"), mv("GOSOURCEURL")),
+    sprintf("# gene2go release: %s", mv("GOEGSOURCEDATE")),
+    sprintf("# evidence codes: %s", paste(PANEL_EVIDENCE, collapse = ",")),
+    sprintf("# terms: in_cell_death subtree of %s only", CELL_DEATH_ROOT),
+    sprintf("# pathways: %s", paste(sprintf("%s=%s", names(PANEL_PATHWAYS), PANEL_PATHWAYS), collapse = ", ")),
+    sprintf("# excluded genes: %s", paste(PANEL_EXCLUDE, collapse = ","))
+  )
+  writeLines(header, PANEL_FILE)
+  suppressWarnings(write.table(panel, PANEL_FILE, sep = ",", row.names = FALSE, append = TRUE, quote = TRUE))
+  screened <- unique(read_parquet(file.path(OUT_DIR, "lineage_effects.parquet"), col_select = "gene_name")$gene_name)
+  counts <- panel %>%
+    mutate(screened = gene_name %in% screened) %>%
+    group_by(pathway) %>%
+    summarise(
+      genes = n(), screened = sum(screened),
+      promotes = sum(screened & effect == "promotes"),
+      suppresses = sum(screened & effect == "suppresses"),
+      regulates = sum(screened & effect == "regulates"),
+      .groups = "drop"
+    ) %>%
+    arrange(match(pathway, names(PANEL_PATHWAYS)))
+  message(sprintf("%s: %d rows, %d genes", PANEL_FILE, nrow(panel), n_distinct(panel$gene_name)))
+  print(as.data.frame(counts))
+  if (any(counts$screened < 10)) message("WARNING: a pathway has fewer than 10 screened genes")
+}
+
+if ("panel" %in% ARGS) {
+  build_panel()
+  quit(save = "no")
+}
+
 GO_ONLY <- "go" %in% ARGS
 EFFECTS_ONLY <- "effects" %in% ARGS
 HIST_ONLY <- "histology" %in% ARGS
 RAW_DIR <- setdiff(ARGS, c("go", "effects", "histology"))[1]
 if (!GO_ONLY && !EFFECTS_ONLY && (is.na(RAW_DIR) || !dir.exists(RAW_DIR))) {
-  stop("Usage: Rscript preprocess.R <raw_dir>   (or: Rscript preprocess.R effects | go | histology <raw_dir>)", call. = FALSE)
+  stop("Usage: Rscript preprocess.R <raw_dir>   (or: Rscript preprocess.R effects | go | panel | histology <raw_dir>)", call. = FALSE)
 }
 RUN_RAW <- !GO_ONLY && !EFFECTS_ONLY && !HIST_ONLY
 RUN_LINEAGE <- !GO_ONLY && !HIST_ONLY
