@@ -41,7 +41,7 @@ library(effsize)
 library(arrow)
 
 ALL_CANCER <- "__all__"
-DEFAULT_CANCER <- ALL_CANCER
+DEFAULT_CANCER <- "Kidney"
 DEFAULT_GENE <- "BCL2L1"
 GROUPINGS <- c("Lineage" = "lineage", "Histology" = "histology")
 DEFAULT_GROUPING <- "lineage"
@@ -278,6 +278,27 @@ ui <- page_sidebar(
     id = "tabs",
 
     nav_panel(
+      "Dependency Plot",
+      checkboxGroupInput(
+        "dep_roles", "Gene groups",
+        choices = PRESET_ROLES, selected = DEFAULT_ROLES, inline = TRUE
+      ),
+      selectizeInput(
+        "dep_genes", "Genes on the plot",
+        choices = NULL, multiple = TRUE, width = "100%",
+        options = list(placeholder = "Type to add any gene", maxOptions = 50)
+      ),
+      tags$p(
+        class = "small text-muted",
+        "Ticking a group selects its genes and keeps any extra genes you added.",
+        "Significance is corrected across the genes shown. The sidebar's \"Rank genes by\"",
+        "switches between Cohen's d (specificity) and the mean CRISPR score (dependency)."
+      ),
+      downloadButton("dl_dep_png", "Download PNG", class = "btn-sm mb-2"),
+      withSpinner(plotOutput("dep_plot", height = "auto"), color = "#c9a86a")
+    ),
+
+    nav_panel(
       "Distribution",
       conditionalPanel(
         condition = "input.gene && input.gene !== ''",
@@ -319,27 +340,6 @@ ui <- page_sidebar(
       downloadButton("dl_group_mean", "Group mean CRISPR scores (all groups)", class = "btn-sm my-2"),
       downloadButton("dl_group_diff", "Group minus other groups (all groups)", class = "btn-sm my-2"),
       withSpinner(DTOutput("rank_table"), color = "#c9a86a")
-    ),
-
-    nav_panel(
-      "Dependency Plot",
-      checkboxGroupInput(
-        "dep_roles", "Gene groups",
-        choices = PRESET_ROLES, selected = DEFAULT_ROLES, inline = TRUE
-      ),
-      selectizeInput(
-        "dep_genes", "Genes on the plot",
-        choices = NULL, multiple = TRUE, width = "100%",
-        options = list(placeholder = "Type to add any gene", maxOptions = 50)
-      ),
-      tags$p(
-        class = "small text-muted",
-        "Ticking a group selects its genes and keeps any extra genes you added.",
-        "Significance is corrected across the genes shown. The sidebar's \"Rank genes by\"",
-        "switches between Cohen's d (specificity) and the mean CRISPR score (dependency)."
-      ),
-      downloadButton("dl_dep_png", "Download PNG", class = "btn-sm mb-2"),
-      withSpinner(plotOutput("dep_plot", height = "auto"), color = "#c9a86a")
     ),
 
     nav_panel(
@@ -434,7 +434,7 @@ server <- function(input, output, session) {
     updateSelectInput(
       session, "cancer",
       choices = c(setNames(ALL_CANCER, "All Cancer Types"), setNames(groups, labels)),
-      selected = if (!is.null(cur) && cur %in% groups) cur else DEFAULT_CANCER
+      selected = if (!is.null(cur) && cur %in% c(ALL_CANCER, groups)) cur else if (DEFAULT_CANCER %in% groups) DEFAULT_CANCER else ALL_CANCER
     )
   })
 
