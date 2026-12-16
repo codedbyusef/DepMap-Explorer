@@ -60,7 +60,7 @@
 # that are more dependent (dependency) or more lineage-selective (specificity).
 # Both keep rows with p.adjust < KEEP_P; the app filters further.
 #
-# go_terms holds a radial layout of the whole ontology (is_a + part_of DAG):
+# go_terms holds a radial layout of the whole ontology:
 # radius = depth (longest path from the root; neighbours alternate between three
 # sub-rings at +-0.3 to spread crowded rings), angle from a spanning tree in
 # which each term hangs under one parent at depth - 1 and gets an angular
@@ -456,6 +456,8 @@ term_sets <- lapply(setNames(ONTOLOGIES, ONTOLOGIES), function(o) {
 })
 if (!HIST_ONLY) death_terms <- c(CELL_DEATH_ROOT, GOBPOFFSPRING[[CELL_DEATH_ROOT]])
 
+in_death <- function(x, onto) onto == "BP" & x %in% death_terms
+
 if (!HIST_ONLY) {
   # Radial layout of one ontology. See the header for the method.
   build_layout <- function(onto) {
@@ -465,18 +467,30 @@ if (!HIST_ONLY) {
       parent = unlist(pmap, use.names = FALSE),
       relation = unlist(lapply(pmap, names), use.names = FALSE)
     ) %>%
-      filter(relation %in% c("isa", "part of"), parent != "all") %>%
+      filter(
+        parent != "all",
+        relation %in% c("isa", "part of") |
+          (relation %in% c("regulates", "positively regulates", "negatively regulates") &
+             in_death(child, onto) & in_death(parent, onto))
+      ) %>%
       distinct()
+    lay <- edges %>%
+      group_by(child) %>%
+      filter(!(in_death(child, onto) & child != CELL_DEATH_ROOT & any(in_death(parent, onto)) & !in_death(parent, onto))) %>%
+      ungroup()
     root <- GO_ROOTS[[onto]]
 
     # Longest path from the root, by relaxation (values only grow; stops on a DAG).
-    ids <- unique(c(root, edges$child, edges$parent))
+    ids <- unique(c(root, lay$child, lay$parent))
     depth <- setNames(rep(NA_integer_, length(ids)), ids)
     depth[root] <- 0L
+    iter <- 0L
     repeat {
-      pd <- depth[edges$parent] + 1L
+      iter <- iter + 1L
+      if (iter > 500L) stop("Layout depth did not converge: the edge set has a cycle", call. = FALSE)
+      pd <- depth[lay$parent] + 1L
       ok <- !is.na(pd)
-      nd <- tapply(pd[ok], edges$child[ok], max)
+      nd <- tapply(pd[ok], lay$child[ok], max)
       cur <- depth[names(nd)]
       upd <- is.na(cur) | nd > cur
       if (!any(upd)) break
@@ -486,7 +500,8 @@ if (!HIST_ONLY) {
     edges <- filter(edges, child %in% names(depth), parent %in% names(depth))
 
     # Spanning tree: one parent at depth - 1 per term (is_a preferred).
-    span <- edges %>%
+    span <- lay %>%
+      filter(child %in% names(depth), parent %in% names(depth)) %>%
       filter(depth[parent] == depth[child] - 1L) %>%
       arrange(child, relation != "isa", parent) %>%
       distinct(child, .keep_all = TRUE)
@@ -543,7 +558,7 @@ if (!HIST_ONLY) {
       ) %>%
       dplyr::select(ontology, ID, term, depth, x, y, n_genes, in_cell_death)
     edges <- edges %>%
-      mutate(ontology = onto, relation = ifelse(relation == "isa", "is_a", "part_of")) %>%
+      mutate(ontology = onto, relation = ifelse(relation == "isa", "is_a", gsub(" ", "_", relation))) %>%
       dplyr::select(ontology, child, parent, relation)
     list(terms = terms, edges = edges)
   }

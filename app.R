@@ -394,7 +394,7 @@ ui <- page_sidebar(
           sliderInput("go_max", "Maximum highlighted terms", min = 10, max = 500, value = 100, step = 10),
           conditionalPanel(
             condition = "input.go_onto === 'BP'",
-            checkboxInput("go_death", "Only cell-death subtree (GO:0008219)", value = FALSE)
+            checkboxInput("go_death", "Only cell-death subtree (GO:0008219)", value = TRUE)
           ),
           checkboxInput("go_gene", "Mark terms annotated to the selected gene", value = FALSE),
           textInput("go_search", "Find a term (name or GO ID)", placeholder = "e.g. apoptotic or GO:0006915"),
@@ -410,9 +410,9 @@ ui <- page_sidebar(
               withSpinner(plotly::plotlyOutput("go_graph", height = "720px"), color = "#c9a86a"),
               tags$p(
                 class = "small text-muted mt-1",
-                "The whole ontology (is_a and part_of) laid out radially: the root is in the centre and",
-                "each ring is one level deeper. Gray points are all GO terms; the cell-death subtree is",
-                "tinted orange. Coloured points are the enriched terms for the current settings, sized by",
+                "The whole ontology (is_a and part_of, plus regulates edges inside the cell-death subtree) laid out",
+                "radially: the root is in the centre and each ring is one level deeper. Gray points are all GO terms;",
+                "the cell-death subtree, including its \"regulation of ...\" terms, is tinted orange and kept in one wedge. Coloured points are the enriched terms for the current settings, sized by",
                 "gene count, with an orange ring if they sit under cell death. Scroll to zoom, drag to pan,",
                 "click a point for details. Paths to the root are off by default; tick the box on the left to draw them."
               )
@@ -1329,6 +1329,7 @@ server <- function(input, output, session) {
     updateSelectizeInput(session, "gene", selected = DEFAULT_GENE)
     updateCheckboxInput(session, "overlay", value = TRUE)
     updateRadioButtons(session, "rank_by", selected = DEFAULT_RANK)
+    updateCheckboxInput(session, "go_death", value = TRUE)
   })
 }
 
