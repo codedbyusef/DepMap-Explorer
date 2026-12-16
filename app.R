@@ -111,6 +111,9 @@ pretty_label <- function(x) tools::toTitleCase(gsub("_", " ", x))
 
 format_p <- function(p) formatC(p, format = "e", digits = 1)
 
+Q_TEST_LABEL <- "Welch t-test, group vs all others, Benjamini-Hochberg across all screened genes (precomputed)"
+P_ALT_LABEL <- "Wilcoxon rank-sum p (altered vs WT, unadjusted)"
+
 # Open the preprocessed Parquet files. The big tables (crispr, copy number,
 # mutations) stay on disk and are filtered through arrow per gene; the small
 # ones are read into memory once when the app starts and shared by all sessions.
@@ -182,6 +185,8 @@ theme_academic <- function() {
       axis.text = element_text(colour = "#b8b4aa"),
       plot.title = element_text(face = "bold"),
       plot.subtitle = element_text(colour = "#b8b4aa"),
+      plot.caption = element_text(colour = "#b8b4aa", hjust = 0, size = 10),
+      plot.caption.position = "plot",
       legend.background = element_rect(fill = COL_BG, colour = NA),
       legend.key = element_rect(fill = COL_BG, colour = NA)
     )
@@ -199,6 +204,14 @@ compare_groups <- function(df) {
     p = suppressWarnings(wilcox.test(alt, wt)$p.value),
     d = effsize::cohen.d(alt, wt)$estimate
   )
+}
+
+lookup_effects <- function(effects, group, genes) {
+  tab <- effects[effects$group == group & effects$gene_name %in% genes,
+                 c("gene_name", "n_lineage", "n_other", "cohen_d", "p", "q", "mean_effect")]
+  out <- left_join(tibble(gene_name = unique(genes)), tab, by = "gene_name")
+  out$tested <- !is.na(out$q)
+  out
 }
 
 group_stats <- function(df, label) {
@@ -291,7 +304,7 @@ ui <- page_sidebar(
       tags$p(
         class = "small text-muted",
         "Ticking a group selects its genes and keeps any extra genes you added.",
-        "Significance is corrected across the genes shown. The sidebar's \"Rank genes by\"",
+        paste0("q-values: ", Q_TEST_LABEL, ", the same values as Gene Rankings. The sidebar's \"Rank genes by\""),
         "switches between Cohen's d (specificity) and the mean CRISPR score (dependency)."
       ),
       downloadButton("dl_dep_png", "Download PNG", class = "btn-sm mb-2"),
@@ -534,8 +547,8 @@ server <- function(input, output, session) {
         "Not enough WT or altered lines for a statistical comparison."
       } else {
         sprintf(
-          "Wilcoxon p = %s    Cohen's d = %.2f    (WT n = %d, altered n = %d)",
-          format_p(cmp$p), cmp$d, cmp$n_wt, cmp$n_alt
+          "%s = %s    Cohen's d = %.2f    (WT n = %d, altered n = %d)",
+          P_ALT_LABEL, format_p(cmp$p), cmp$d, cmp$n_wt, cmp$n_alt
         )
       }
 
@@ -639,7 +652,7 @@ server <- function(input, output, session) {
     tags$div(
       class = "mt-3",
       tags$p(
-        tags$strong("Wilcoxon p = "), format_p(cmp$p), tags$br(),
+        tags$strong(paste0(P_ALT_LABEL, " = ")), format_p(cmp$p), tags$br(),
         tags$strong("Cohen's d = "), sprintf("%.2f", cmp$d), tags$br(),
         tags$strong("Lines: "), sprintf("WT n = %d, altered n = %d", cmp$n_wt, cmp$n_alt)
       )
@@ -719,10 +732,10 @@ server <- function(input, output, session) {
       `Median effect` = round(df$median_effect, 3),
       `% lines dependent` = round(100 * df$frac_dependent, 1),
       `Cohen's d` = round(df$cohen_d, 3),
-      q = signif(df$q, 3),
+      `q (Welch, BH)` = signif(df$q, 3),
       `Cell lines` = df$n
     )
-    if (input$cancer == ALL_CANCER) out <- select(out, -`Cohen's d`, -q)
+    if (input$cancer == ALL_CANCER) out <- select(out, -`Cohen's d`, -`q (Welch, BH)`)
     out
   })
 
@@ -753,6 +766,7 @@ server <- function(input, output, session) {
         title = paste("Gene ranking:", cohort_label()),
         subtitle = sprintf("%s genes ranked by %s (most dependent on the left)",
                            format(nrow(df), big.mark = ","), tolower(names(RANK_CHOICES)[RANK_CHOICES == metric])),
+        caption = if (input$cancer != ALL_CANCER) paste(strwrap(paste("q in the table:", Q_TEST_LABEL), 90), collapse = "\n"),
         x = "Rank", y = y_lab
       ) +
       theme_academic()
@@ -825,14 +839,6 @@ server <- function(input, output, session) {
     )
   })
 
-  # Lineage vs all other lineages for each selected gene. Cohen's d is lineage minus
-  # others (negative = lineage more dependent). Significance is a Wilcoxon test
-  # with Benjamini-Hochberg correction across the genes shown, the same family
-  # of tests the plot shows. Scores are read from the crispr Parquet file for the
-  # selected genes only.
-  # With "dependency" ranking the plot shows each gene's mean CRISPR score in the
-  # lineage (or across all lines for All Cancer Types); the outline still marks
-  # the lineage-vs-others Wilcoxon test.
   panel_effects <- reactive({
     cancer <- req(input$cancer)
     metric <- req(input$rank_by)
@@ -844,27 +850,27 @@ server <- function(input, output, session) {
       select(depmap_id, gene_name, dependency) %>%
       collect() %>%
       left_join(select(DATA$meta, depmap_id, group = all_of(gcol())), by = "depmap_id")
-    if (!all_types) pc <- filter(pc, !is.na(group))
-    res <- lapply(split(pc, pc$gene_name), function(g) {
-      if (all_types) {
-        return(data.frame(
-          gene_name = g$gene_name[1], n_lineage = nrow(g), n_other = 0L,
-          mean_lineage = mean(g$dependency), mean_other = NA_real_, cohen_d = NA_real_, p = NA_real_
-        ))
+    if (all_types) {
+      df <- pc %>%
+        group_by(gene_name) %>%
+        summarise(n_lineage = n(), n_other = 0L, mean_lineage = mean(dependency),
+                  mean_other = NA_real_, .groups = "drop") %>%
+        mutate(cohen_d = NA_real_, q = NA_real_, tested = FALSE)
+    } else {
+      df <- pc %>%
+        filter(!is.na(group)) %>%
+        group_by(gene_name) %>%
+        summarise(n_lineage = sum(group == cancer), n_other = sum(group != cancer),
+                  mean_lineage = mean(dependency[group == cancer]),
+                  mean_other = mean(dependency[group != cancer]), .groups = "drop") %>%
+        filter(n_lineage > 0)
+      validate(need(nrow(df) > 0, "No cell lines with CRISPR data for these genes in this group."))
+      df <- left_join(df, select(lookup_effects(DATA$effects[[gcol()]], cancer, df$gene_name),
+                                 gene_name, cohen_d, q, tested), by = "gene_name")
+      if (metric == "specificity") {
+        validate(need(any(df$tested), "No precomputed test for this group (groups need at least 5 cell lines)."))
       }
-      a <- g$dependency[g$group == cancer]
-      b <- g$dependency[g$group != cancer]
-      if (length(a) < 5 || length(b) < 2) return(NULL)
-      data.frame(
-        gene_name = g$gene_name[1], n_lineage = length(a), n_other = length(b),
-        mean_lineage = mean(a), mean_other = mean(b),
-        cohen_d = effsize::cohen.d(a, b)$estimate,
-        p = suppressWarnings(wilcox.test(a, b)$p.value)
-      )
-    })
-    df <- bind_rows(res)
-    validate(need(nrow(df) > 0, "Not enough cell lines in this group (at least 5 are needed)."))
-    df$q <- p.adjust(df$p, method = "BH")
+    }
     df <- left_join(df, GENE_PANEL, by = "gene_name")
     df$role[is.na(df$role)] <- "added gene"
     df
@@ -875,16 +881,18 @@ server <- function(input, output, session) {
     by_dependency <- input$rank_by == "dependency"
     all_types <- input$cancer == ALL_CANCER
     df$value <- if (by_dependency) df$mean_lineage else df$cohen_d
-    df <- df[order(df$value), ]
-    df$gene_name <- factor(df$gene_name, levels = df$gene_name)
+    df$value[is.na(df$value)] <- 0
+    df <- df[order(!df$tested & !all_types, df$value), ]
+    df$label <- ifelse(df$tested | all_types, df$gene_name, paste(df$gene_name, "(not tested)"))
+    df$gene_name <- factor(df$label, levels = df$label)
     df$sig <- !is.na(df$q) & df$q < 0.05
     df$role <- droplevels(factor(df$role, levels = names(ROLE_COLOURS)))
 
     if (by_dependency) {
       subtitle <- if (all_types) {
-        "Mean CRISPR score across all cell lines. Below -0.5: dependency."
+        "Mean CRISPR score across all cell lines. Below -0.5: dependency. No group test with All Cancer Types."
       } else {
-        sprintf("Filled: mean CRISPR score in this group. Hollow diamond: mean in all %s.\nOutlined points: q < 0.05 (Wilcoxon group vs others, BH across the genes shown)", OTHER_TEXT[[gcol()]])
+        sprintf("Filled: mean CRISPR score in this group. Hollow diamond: mean in all %s.\nOutlined points: q < 0.05", OTHER_TEXT[[gcol()]])
       }
       x_lab <- if (all_types) {
         sprintf("Mean CRISPR gene effect, all cell lines (n=%s)", format(max(df$n_lineage), big.mark = ","))
@@ -893,7 +901,7 @@ server <- function(input, output, session) {
       }
       x_scale <- scale_x_continuous(breaks = seq(-4, 2, by = 0.5))
     } else {
-      subtitle <- "Negative d: group more dependent than the others.\nOutlined points: q < 0.05 (Wilcoxon, BH across the genes shown)"
+      subtitle <- "Negative d: group more dependent than the others.\nOutlined points: q < 0.05"
       x_lab <- sprintf(
         "Cohen's d, %s (n=%d) vs all %s (n=%s)",
         tolower(cohort_label()), max(df$n_lineage), OTHER_TEXT[[gcol()]], format(max(df$n_other), big.mark = ",")
@@ -911,7 +919,8 @@ server <- function(input, output, session) {
     }
     p +
       geom_segment(aes(x = 0, xend = value, yend = gene_name, colour = role), alpha = 0.55, linewidth = 0.7) +
-      geom_point(data = df[!df$sig, ], aes(colour = role), size = 2.6) +
+      geom_point(data = df[!df$sig & (df$tested | all_types), ], aes(colour = role), size = 2.6) +
+      geom_point(data = df[!df$tested & !all_types, ], colour = COL_NEUTRAL, shape = 1, size = 2.6) +
       geom_point(data = df[df$sig, ], aes(fill = role), shape = 21, colour = COL_FG, size = 4, stroke = 1) +
       scale_colour_manual(values = ROLE_COLOURS, name = NULL) +
       scale_fill_manual(values = ROLE_COLOURS, guide = "none") +
@@ -919,6 +928,7 @@ server <- function(input, output, session) {
       labs(
         title = paste("Dependency by gene:", cohort_label()),
         subtitle = subtitle,
+        caption = if (!all_types) paste(strwrap(paste0("q: ", Q_TEST_LABEL, ". Not tested: gene absent from the precomputed table for this group."), 90), collapse = "\n"),
         x = x_lab,
         y = NULL
       ) +
