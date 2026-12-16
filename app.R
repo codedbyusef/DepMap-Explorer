@@ -1456,8 +1456,8 @@ server <- function(input, output, session) {
 
     # 5. labels: top 20 enriched terms, plus search matches when there are few
     lab_ids <- unique(c(if (isTRUE(input$go_labels)) head(hl$ID, 20), if (length(st) <= 10) st))
-    label_tr <- if (length(lab_ids) == 0) blank(type = "scatter", mode = "text") else list(
-      type = "scatter", mode = "text",
+    label_tr <- if (length(lab_ids) == 0) blank(type = "scattergl", mode = "text") else list(
+      type = "scattergl", mode = "text",
       x = I(terms$x[ix[lab_ids]]), y = I(terms$y[ix[lab_ids]]),
       text = I(terms$term[ix[lab_ids]]), textposition = "top center",
       textfont = list(color = COL_FG, size = 11),
