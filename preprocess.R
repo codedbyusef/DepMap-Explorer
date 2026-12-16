@@ -103,7 +103,9 @@ PANEL_PATHWAYS <- c(
   "Anoikis" = "GO:0043276",
   "MOMP" = "GO:1902686",
   "Necroptosis" = "GO:0070266",
-  "Ferroptosis" = "GO:0097707"
+  "Ferroptosis" = "GO:0097707",
+  "Pyroptosis" = "GO:0141201",
+  "Autophagic cell death" = "GO:0048102"
 )
 
 build_panel <- function() {
@@ -111,40 +113,68 @@ build_panel <- function() {
     library(GO.db)
     library(org.Hs.eg.db)
   })
+  ce_file <- file.path(OUT_DIR, "common_essentials.parquet")
+  if (!file.exists(ce_file)) {
+    stop("Missing ", ce_file, ". Run `Rscript get_data.R` or `Rscript preprocess.R histology <raw_dir>` first.", call. = FALSE)
+  }
+  common_essentials <- read_parquet(ce_file)$gene_name
   death <- read_parquet(file.path(OUT_DIR, "go_terms.parquet")) %>%
     filter(ontology == "BP", in_cell_death) %>%
     pull(ID)
-  ann <- AnnotationDbi::select(
+  offspring <- function(ids) unique(c(ids, unlist(AnnotationDbi::mget(ids, GOBPOFFSPRING, ifnotfound = NA), use.names = FALSE)))
+  ann_all <- AnnotationDbi::select(
     org.Hs.eg.db, keys = AnnotationDbi::keys(org.Hs.eg.db, "SYMBOL"), keytype = "SYMBOL",
     columns = c("GO", "EVIDENCE", "ONTOLOGY")
   ) %>%
     filter(ONTOLOGY == "BP", EVIDENCE %in% PANEL_EVIDENCE, GO %in% death, !SYMBOL %in% PANEL_EXCLUDE) %>%
     distinct(gene_name = SYMBOL, GO, EVIDENCE)
-  offspring <- function(ids) unique(c(ids, unlist(AnnotationDbi::mget(ids, GOBPOFFSPRING, ifnotfound = NA), use.names = FALSE)))
+  ann <- filter(ann_all, !gene_name %in% common_essentials)
   reg_children <- function(ids, rel) {
     ch <- AnnotationDbi::mget(ids, GOBPCHILDREN, ifnotfound = NA)
     unique(unlist(lapply(ch, function(x) x[!is.na(x) & names(x) == rel]), use.names = FALSE))
   }
-  rows <- lapply(names(PANEL_PATHWAYS), function(pw) {
+  term_sets <- lapply(setNames(names(PANEL_PATHWAYS), names(PANEL_PATHWAYS)), function(pw) {
     terms <- intersect(offspring(PANEL_PATHWAYS[[pw]]), death)
-    pos <- intersect(offspring(reg_children(terms, "positively regulates")), death)
-    neg <- intersect(offspring(reg_children(terms, "negatively regulates")), death)
-    ann %>%
-      filter(GO %in% terms) %>%
-      group_by(gene_name) %>%
-      summarise(
-        has_pos = any(GO %in% pos), has_neg = any(GO %in% neg),
-        go_term = paste(sort(unique(GO)), collapse = ";"),
-        evidence_code = paste(sort(unique(EVIDENCE)), collapse = ";"),
-        .groups = "drop"
-      ) %>%
-      mutate(
-        pathway = pw,
-        effect = case_when(has_pos & !has_neg ~ "promotes", has_neg & !has_pos ~ "suppresses", TRUE ~ "regulates")
-      ) %>%
-      dplyr::select(gene_name, pathway, effect, go_term, evidence_code)
+    pos_kids <- reg_children(terms, "positively regulates")
+    neg_kids <- reg_children(terms, "negatively regulates")
+    any_kids <- c(pos_kids, neg_kids, reg_children(terms, "regulates"))
+    list(
+      terms = terms,
+      pos = intersect(offspring(pos_kids), death),
+      neg = intersect(offspring(neg_kids), death),
+      core = setdiff(terms, intersect(offspring(any_kids), death))
+    )
   })
-  panel <- bind_rows(rows) %>% arrange(match(pathway, names(PANEL_PATHWAYS)), gene_name)
+  panel_for <- function(ann) {
+    rows <- lapply(names(PANEL_PATHWAYS), function(pw) {
+      ts <- term_sets[[pw]]
+      ann %>%
+        filter(GO %in% ts$terms) %>%
+        group_by(gene_name, GO) %>%
+        summarise(codes = list(sort(unique(EVIDENCE))), .groups = "drop") %>%
+        mutate(kind = case_when(GO %in% ts$pos ~ "promotes", GO %in% ts$neg ~ "suppresses", GO %in% ts$core ~ "promotes", TRUE ~ "other")) %>%
+        group_by(gene_name) %>%
+        summarise(
+          n_promotes = sum(kind == "promotes"), n_suppresses = sum(kind == "suppresses"),
+          go_term = paste(sort(unique(GO)), collapse = ";"),
+          evidence_code = paste(sort(unique(unlist(codes))), collapse = ";"),
+          .groups = "drop"
+        ) %>%
+        mutate(
+          pathway = pw,
+          effect = case_when(
+            n_promotes > n_suppresses ~ "promotes",
+            n_suppresses > n_promotes ~ "suppresses",
+            n_promotes > 0 ~ "mixed",
+            TRUE ~ "regulates"
+          )
+        ) %>%
+        dplyr::select(gene_name, pathway, effect, go_term, evidence_code, n_promotes, n_suppresses)
+    })
+    bind_rows(rows) %>% arrange(match(pathway, names(PANEL_PATHWAYS)), gene_name)
+  }
+  panel <- panel_for(ann)
+  before <- panel_for(ann_all)
   meta <- AnnotationDbi::metadata(org.Hs.eg.db)
   mv <- function(n) meta$value[meta$name == n]
   header <- c(
@@ -154,11 +184,16 @@ build_panel <- function() {
     sprintf("# evidence codes: %s", paste(PANEL_EVIDENCE, collapse = ",")),
     sprintf("# terms: in_cell_death subtree of %s only", CELL_DEATH_ROOT),
     sprintf("# pathways: %s", paste(sprintf("%s=%s", names(PANEL_PATHWAYS), PANEL_PATHWAYS), collapse = ", ")),
-    sprintf("# excluded genes: %s", paste(PANEL_EXCLUDE, collapse = ","))
+    sprintf("# excluded genes: %s", paste(PANEL_EXCLUDE, collapse = ",")),
+    sprintf("# excluded: %d common-essential genes from common_essentials.parquet", length(common_essentials)),
+    "# direction: n_promotes counts distinct GO terms that are core-process or positive-regulation terms, n_suppresses counts negative-regulation terms; more promotes = promotes, more suppresses = suppresses, equal and non-zero = mixed, only undirected regulation terms = regulates"
   )
   writeLines(header, PANEL_FILE)
   suppressWarnings(write.table(panel, PANEL_FILE, sep = ",", row.names = FALSE, append = TRUE, quote = TRUE))
   screened <- unique(read_parquet(file.path(OUT_DIR, "lineage_effects.parquet"), col_select = "gene_name")$gene_name)
+  removed <- before %>%
+    filter(gene_name %in% common_essentials) %>%
+    count(pathway, name = "common_essential_removed")
   counts <- panel %>%
     mutate(screened = gene_name %in% screened) %>%
     group_by(pathway) %>%
@@ -166,9 +201,12 @@ build_panel <- function() {
       genes = n(), screened = sum(screened),
       promotes = sum(screened & effect == "promotes"),
       suppresses = sum(screened & effect == "suppresses"),
+      mixed = sum(screened & effect == "mixed"),
       regulates = sum(screened & effect == "regulates"),
       .groups = "drop"
     ) %>%
+    left_join(removed, by = "pathway") %>%
+    mutate(common_essential_removed = coalesce(common_essential_removed, 0L)) %>%
     arrange(match(pathway, names(PANEL_PATHWAYS)))
   message(sprintf("%s: %d rows, %d genes", PANEL_FILE, nrow(panel), n_distinct(panel$gene_name)))
   print(as.data.frame(counts))

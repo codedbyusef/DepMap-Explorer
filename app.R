@@ -88,22 +88,38 @@ EFFECT_COLOURS <- c(
   "mixed" = "#f0a030",
   "added gene" = "#8f98a3"
 )
-PANEL_EFFECTS <- c("promotes", "suppresses", "regulates")
+PANEL_EFFECTS <- c("promotes", "suppresses", "mixed", "regulates")
 PANEL_FILE <- "cell_death_panel.csv"
 PANEL <- read.csv(PANEL_FILE, comment.char = "#", stringsAsFactors = FALSE)
 PANEL_INFO <- sub("^# ", "", grep("^#", readLines(PANEL_FILE, n = 20), value = TRUE))
 PATHWAYS <- unique(PANEL$pathway)
 PATHWAY_ABBR <- c(
   "Intrinsic apoptosis" = "intr", "Extrinsic apoptosis" = "extr", "Anoikis" = "anoik",
-  "MOMP" = "MOMP", "Necroptosis" = "necr", "Ferroptosis" = "ferr"
+  "MOMP" = "MOMP", "Necroptosis" = "necr", "Ferroptosis" = "ferr",
+  "Pyroptosis" = "pyro", "Autophagic cell death" = "autoph"
 )
+CANONICAL_GENES <- c("BAX", "BAK1", "CASP8", "FADD", "CFLAR", "RIPK1", "RIPK3", "MLKL", "AIFM2", "SLC7A11", "GSDMD")
+PATHWAY_LOW_N <- 8
 DEFAULT_TOP_N <- 10
 
 panel_top_genes <- function(panel, pathways, effects, scores, n) {
-  p <- panel[panel$pathway %in% pathways & panel$effect %in% effects, c("gene_name", "pathway")]
-  p <- inner_join(p, scores, by = "gene_name")
-  p <- p[order(p$score), ]
-  unique(unlist(lapply(split(p$gene_name, p$pathway), head, n), use.names = FALSE))
+  genes <- unique(panel$gene_name[panel$pathway %in% pathways & panel$effect %in% effects])
+  p <- scores[scores$gene_name %in% genes, ]
+  p <- p[order(is.na(p$q), p$q, p$score), ]
+  head(p$gene_name, n)
+}
+
+pathway_screened_counts <- function(panel, genes) {
+  vapply(unique(panel$pathway), function(p) sum(unique(panel$gene_name[panel$pathway == p]) %in% genes), integer(1))
+}
+
+split_canonical <- function(genes, available) {
+  list(keep = genes[genes %in% available], dropped = genes[!genes %in% available])
+}
+
+wrap_text <- function(x, width = 95) {
+  if (is.null(x)) return(NULL)
+  paste(unlist(lapply(strsplit(x, "\n", fixed = TRUE)[[1]], strwrap, width = width)), collapse = "\n")
 }
 
 panel_gene_info <- function(panel, genes, pathways) {
@@ -182,6 +198,61 @@ pathway_rank_boot <- function(scores, groups, B = PATHWAY_BOOT_B, seed = 1, min_
   }))
 }
 
+pathway_loo <- function(raw, groups, group, min_n = MIN_GROUP_N) {
+  raw$group <- unname(groups[raw$depmap_id])
+  raw <- raw[!is.na(raw$group), ]
+  lines <- sort(unique(raw$depmap_id))
+  genes <- sort(unique(raw$gene_name))
+  X <- matrix(NA_real_, length(lines), length(genes), dimnames = list(lines, genes))
+  X[cbind(match(raw$depmap_id, lines), match(raw$gene_name, genes))] <- raw$dependency
+  grp <- unname(groups[lines])
+  have <- !is.na(X)
+  S <- rowSums(X, na.rm = TRUE)
+  N <- rowSums(have)
+  kept_of <- function(keep) {
+    n_by <- table(grp[keep])
+    names(n_by)[n_by >= min_n]
+  }
+  d_of <- function(score, keep) {
+    keep <- keep & is.finite(score)
+    kept <- kept_of(keep)
+    if (!(group %in% kept) || length(kept) < 2) return(NA_real_)
+    use <- keep & grp %in% kept
+    unname(group_vs_others_d(score[use], grp[use], sort(kept))[group])
+  }
+  d_all <- d_of(S / N, N > 0)
+  kept_all <- kept_of(N > 0)
+  per_gene <- lapply(seq_along(genes), function(j) {
+    xj <- X[, j]
+    hj <- have[, j]
+    Nj <- N - hj
+    Sj <- S - ifelse(hj, xj, 0)
+    use <- hj & grp %in% kept_all
+    in_g <- use & grp == group
+    in_o <- use & grp != group
+    d_gene <- if (sum(in_g) >= 2 && sum(in_o) >= 2) {
+      unname(group_vs_others_d(xj[use], grp[use], sort(kept_all))[group])
+    } else {
+      NA_real_
+    }
+    tibble(
+      gene_name = genes[j], mean_group = mean(xj[in_g]), mean_other = mean(xj[in_o]),
+      d_gene = d_gene, d_without = d_of(Sj / Nj, Nj > 0)
+    )
+  })
+  list(d_all = d_all, genes = mutate(bind_rows(per_gene), change = d_without - d_all))
+}
+
+loo_flag <- function(d_all, d_without, genes, frac = 0.5) {
+  if (!is.finite(d_all)) return(character())
+  ok <- is.finite(d_without)
+  big <- ok & abs(d_without - d_all) > frac * abs(d_all)
+  flip <- ok & sign(d_without) * sign(d_all) < 0
+  genes[big | flip]
+}
+
+path_height <- function(n, per = 22, base = 170, lo = 480, hi = 1800) min(hi, max(lo, base + per * n))
+
 format_rank <- function(med, lo, hi) sprintf("%s (%s–%s)", round(med, 1), round(lo, 1), round(hi, 1))
 
 pretty_label <- function(x) tools::toTitleCase(gsub("_", " ", x))
@@ -248,6 +319,13 @@ open_data <- function(dir = DATA_DIR) {
 
 DATA <- open_data()
 GROUP_CHOICES <- GROUPINGS[GROUPINGS %in% names(DATA$effects)]
+PATHWAY_SCREENED <- pathway_screened_counts(PANEL, DATA$genes)
+PATHWAY_LOW_POWER <- names(PATHWAY_SCREENED)[PATHWAY_SCREENED < PATHWAY_LOW_N]
+PATHWAY_CHOICES <- setNames(
+  PATHWAYS,
+  ifelse(PATHWAYS %in% PATHWAY_LOW_POWER,
+         sprintf("%s (low power: %d screened genes)", PATHWAYS, PATHWAY_SCREENED[PATHWAYS]), PATHWAYS)
+)
 
 group_label <- function(x, grouping) if (grouping == "lineage") pretty_label(x) else x
 
@@ -261,6 +339,7 @@ theme_academic <- function() {
       panel.grid.major.y = element_line(colour = "#2a2e36"),
       text = element_text(colour = COL_FG),
       axis.text = element_text(colour = "#b8b4aa"),
+      plot.title.position = "plot",
       plot.title = element_text(face = "bold"),
       plot.subtitle = element_text(colour = "#b8b4aa"),
       plot.caption = element_text(colour = "#b8b4aa", hjust = 0, size = 10),
@@ -371,22 +450,23 @@ ui <- page_sidebar(
 
     nav_panel(
       "Dependency Plot",
-      checkboxGroupInput("dep_pathways", "Pathways", choices = PATHWAYS, selected = PATHWAYS, inline = TRUE),
+      checkboxGroupInput("dep_pathways", "Pathways", choices = PATHWAY_CHOICES, selected = PATHWAYS, inline = TRUE),
       checkboxGroupInput(
         "dep_effect", "Effect on cell death (from GO positive / negative regulation terms)",
         choices = PANEL_EFFECTS, selected = PANEL_EFFECTS, inline = TRUE
       ),
-      sliderInput("dep_top_n", "Top genes per pathway, by the sidebar ranking", min = 1, max = 50,
-                  value = DEFAULT_TOP_N, step = 1),
+      sliderInput("dep_top_n", "Genes shown (lowest q first)", min = 5, max = 100,
+                  value = DEFAULT_TOP_N, step = 5),
       selectizeInput(
         "dep_genes", "Genes on the plot",
         choices = NULL, multiple = TRUE, width = "100%",
         options = list(placeholder = "Type to add any gene", maxOptions = 50)
       ),
+      actionButton("dep_canonical", "Canonical cell-death genes", class = "btn-sm btn-outline-secondary mb-2"),
       tags$p(
         class = "small text-muted",
-        "The panel holds genes with experimental GO annotations (EXP, IDA, IMP, IGI, IEP) to six cell death pathways.",
-        "Changing the pathways, effects, top N, group or ranking reselects the top panel genes and keeps any extra genes you added.",
+        "The panel holds genes with experimental GO annotations (EXP, IDA, IMP, IGI, IEP) to the cell death pathways above.",
+        "Changing the pathways, effects, number of genes or group reselects the panel genes with the lowest q (the highest mean effect rank with All Cancer Types) and keeps any extra genes you added.",
         paste0("q-values: ", Q_TEST_LABEL, ", the same values as Gene Rankings. The sidebar's \"Rank genes by\""),
         "switches between Cohen's d, group − others (specificity) and the mean CRISPR score (dependency)."
       ),
@@ -396,17 +476,29 @@ ui <- page_sidebar(
 
     nav_panel(
       "Pathway Dependency",
-      selectInput("path_pathway", "Pathway", choices = PATHWAYS, selected = PATHWAYS[1]),
+      selectInput("path_pathway", "Pathway", choices = PATHWAY_CHOICES, selected = PATHWAYS[1]),
       tags$p(
         class = "small text-muted",
         "Baseline dependency per group: for each cell line the mean CRISPR score of this pathway's",
         "experimentally annotated panel genes, split into death-promoting and death-suppressing genes.",
         "Each group is compared against all others (Cohen's d, group − others; negative = group more dependent).",
-        sprintf("Ranks come from %d bootstrap resamples of the cell lines within each group (95%% percentile interval).", PATHWAY_BOOT_B)
+        sprintf("Ranks come from %d bootstrap resamples of the cell lines within each group (95%% percentile interval).", PATHWAY_BOOT_B),
+        sprintf("Pathways with fewer than %d screened panel genes are marked low power.", PATHWAY_LOW_N)
       ),
-      withSpinner(plotOutput("path_plot", height = "480px"), color = "#c9a86a"),
+      withSpinner(plotOutput("path_plot", height = "auto"), color = "#c9a86a"),
       downloadButton("dl_path_csv", "Download CSV (all pathways)", class = "btn-sm my-2"),
-      withSpinner(DTOutput("path_table"), color = "#c9a86a")
+      withSpinner(DTOutput("path_table"), color = "#c9a86a"),
+      tags$hr(),
+      tags$h5("Per-gene breakdown for the selected group"),
+      radioButtons("path_effect", "Direction", choices = PATHWAY_EFFECTS, selected = PATHWAY_EFFECTS[1], inline = TRUE),
+      tags$p(
+        class = "small text-muted",
+        "One row per screened gene of the selected pathway and direction. The pathway score is the mean CRISPR score of the",
+        "pathway's genes per cell line; \"Pathway d without this gene\" recomputes the same Cohen's d (group − others) after",
+        "dropping that gene. Sorted by the size of that change, largest first."
+      ),
+      uiOutput("path_loo_flag"),
+      withSpinner(DTOutput("path_gene_table"), color = "#c9a86a")
     ),
 
     nav_panel(
@@ -658,7 +750,7 @@ server <- function(input, output, session) {
       scale_colour_manual(values = band_colours, name = "Gene effect") +
       labs(
         title = paste(gene, "CRISPR gene effect in", cohort_label()),
-        subtitle = subtitle,
+        subtitle = wrap_text(subtitle),
         y = "Gene effect score"
       ) +
       theme_academic()
@@ -903,12 +995,25 @@ server <- function(input, output, session) {
     cancer <- req(input$cancer)
     metric <- req(input$rank_by)
     if (cancer == ALL_CANCER) {
-      if (metric != "dependency") return(tibble(gene_name = character(), score = numeric()))
-      return(transmute(DATA$pan, gene_name, score = mean_effect))
+      if (metric != "dependency") return(tibble(gene_name = character(), q = numeric(), score = numeric()))
+      return(transmute(DATA$pan, gene_name, q = NA_real_, score = mean_effect))
     }
     tab <- DATA$effects[[gcol()]]
     tab <- tab[tab$group == cancer, ]
-    tibble(gene_name = tab$gene_name, score = if (metric == "dependency") tab$mean_effect else tab$cohen_d)
+    tibble(gene_name = tab$gene_name, q = tab$q, score = if (metric == "dependency") tab$mean_effect else tab$cohen_d)
+  })
+
+  observeEvent(input$dep_canonical, {
+    r <- split_canonical(CANONICAL_GENES, DATA$genes)
+    updateSelectizeInput(session, "dep_genes", selected = r$keep)
+    showNotification(
+      if (length(r$dropped) == 0) {
+        sprintf("Selected %d canonical cell-death genes.", length(r$keep))
+      } else {
+        sprintf("Selected %d canonical cell-death genes. Not in the data, dropped: %s.", length(r$keep), paste(r$dropped, collapse = ", "))
+      },
+      type = if (length(r$dropped) == 0) "message" else "warning"
+    )
   })
 
   observeEvent(list(input$dep_pathways, input$dep_effect, input$dep_top_n, rank_scores()), ignoreNULL = FALSE, {
@@ -959,7 +1064,8 @@ server <- function(input, output, session) {
     all_types <- input$cancer == ALL_CANCER
     df$value <- if (by_dependency) df$mean_lineage else df$cohen_d
     df$value[is.na(df$value)] <- 0
-    df <- df[order(!df$tested & !all_types, df$value), ]
+    df <- df[order(!df$tested & !all_types, is.na(df$q), df$q, df$value), ]
+    df <- df[rev(seq_len(nrow(df))), ]
     df$label <- ifelse(nzchar(df$pathways), sprintf("%s [%s]", df$gene_name, df$pathways), df$gene_name)
     df$label <- ifelse(df$tested | all_types, df$label, paste(df$label, "(not tested)"))
     df$gene_name <- factor(df$label, levels = df$label)
@@ -968,9 +1074,9 @@ server <- function(input, output, session) {
 
     if (by_dependency) {
       subtitle <- if (all_types) {
-        "Mean CRISPR score across all cell lines. Below -0.5: dependency. No group test with All Cancer Types."
+        "Mean CRISPR score across all cell lines. Below -0.5: dependency. No group test with All Cancer Types. Genes sorted by mean score, most dependent at the top."
       } else {
-        sprintf("Filled: mean CRISPR score in this group. Hollow diamond: mean in all %s.\nOutlined points: q < 0.05", OTHER_TEXT[[gcol()]])
+        sprintf("Filled: mean CRISPR score in this group. Hollow diamond: mean in all %s.\nOutlined points: q < 0.05. Genes sorted by q, smallest at the top.", OTHER_TEXT[[gcol()]])
       }
       x_lab <- if (all_types) {
         sprintf("Mean CRISPR gene effect, all cell lines (n=%s)", format(max(df$n_lineage), big.mark = ","))
@@ -979,7 +1085,7 @@ server <- function(input, output, session) {
       }
       x_scale <- scale_x_continuous(breaks = seq(-4, 2, by = 0.5))
     } else {
-      subtitle <- "Negative d: group more dependent than the others.\nOutlined points: q < 0.05"
+      subtitle <- "Negative d: group more dependent than the others.\nOutlined points: q < 0.05. Genes sorted by q, smallest at the top."
       x_lab <- sprintf(
         "Cohen's d, %s (n=%d) − all %s (n=%s); negative = group more dependent",
         tolower(cohort_label()), max(df$n_lineage), OTHER_TEXT[[gcol()]], format(max(df$n_other), big.mark = ",")
@@ -1005,7 +1111,7 @@ server <- function(input, output, session) {
       x_scale +
       labs(
         title = paste("Dependency by gene:", cohort_label()),
-        subtitle = subtitle,
+        subtitle = wrap_text(subtitle),
         caption = if (!all_types) paste(strwrap(paste0("q: ", Q_TEST_LABEL, ". Not tested: gene absent from the precomputed table for this group."), 90), collapse = "\n"),
         x = x_lab,
         y = NULL
@@ -1018,9 +1124,7 @@ server <- function(input, output, session) {
           colour = unname(EFFECT_COLOURS[as.character(df$role)]),
           face = ifelse(df$sig, "bold", "plain")
         ),
-        legend.position = "inside",
-        legend.position.inside = c(0.98, 0.02),
-        legend.justification = c(1, 0)
+        legend.position = "bottom"
       )
   })
 
@@ -1058,25 +1162,29 @@ server <- function(input, output, session) {
     df <- df[df$pathway == req(input$path_pathway), ]
     validate(need(nrow(df) > 0, "This pathway has no promoting or suppressing panel genes with enough cell lines."))
     grouping <- gcol()
-    df$label <- group_label(df$group, grouping)
-    sel <- if (input$cancer != ALL_CANCER) group_label(input$cancer, grouping) else NA
+    shorten <- function(x) ifelse(nchar(x) > 40, paste0(substr(x, 1, 38), "…"), x)
+    df$label <- shorten(group_label(df$group, grouping))
+    sel <- if (input$cancer != ALL_CANCER) shorten(group_label(input$cancer, grouping)) else NA
     df$is_sel <- !is.na(sel) & df$label == sel
     df$label <- factor(df$label, levels = unique(df$label[order(df$rank_med)]))
-    eff_label <- c(promotes = "Death-promoting genes", suppresses = "Death-suppressing genes")
+    eff_label <- c(promotes = "Promotes", suppresses = "Suppresses")
     ng <- tapply(df$n_genes, df$effect, max)
+    facet_label <- function(eff, n) sprintf("%s (%d %s)", eff_label[eff], n, ifelse(n == 1, "gene", "genes"))
     df$facet <- factor(
-      sprintf("%s (%d genes)", eff_label[as.character(df$effect)], ng[as.character(df$effect)]),
-      levels = sprintf("%s (%d genes)", eff_label[PATHWAY_EFFECTS], ng[PATHWAY_EFFECTS])
+      facet_label(as.character(df$effect), ng[as.character(df$effect)]),
+      levels = facet_label(PATHWAY_EFFECTS, ng[PATHWAY_EFFECTS])
     )
+    low <- input$path_pathway %in% PATHWAY_LOW_POWER
     ggplot(df, aes(x = rank_med, y = label)) +
       geom_segment(aes(x = rank_lo, xend = rank_hi, yend = label, colour = is_sel), linewidth = 1) +
       geom_point(aes(colour = is_sel), size = 2.8) +
       facet_wrap(~ facet, nrow = 1) +
       scale_colour_manual(values = c(`TRUE` = COL_GOLD, `FALSE` = COL_NEUTRAL), guide = "none") +
-      scale_x_continuous(breaks = scales::breaks_width(5)) +
+      scale_x_continuous(breaks = scales::breaks_pretty(4)) +
       labs(
-        title = paste0("Baseline dependency by pathway: ", input$path_pathway, " (", pretty_label(grouping), ")"),
-        subtitle = sprintf("Rank 1 = most dependent group (most negative Cohen's d, group − others). Bars: 95%% bootstrap interval over %d resamples.", PATHWAY_BOOT_B),
+        title = paste0("Baseline dependency by pathway: ", input$path_pathway, if (low) " [low power]", " (", pretty_label(grouping), ")"),
+        subtitle = wrap_text(sprintf("Rank 1 = most dependent group (most negative Cohen's d, group − others). Bars: 95%% bootstrap interval over %d resamples.", PATHWAY_BOOT_B)),
+        caption = if (low) wrap_text(sprintf("Low power: this pathway has %d screened panel genes (fewer than %d), so its ranks are exploratory.", PATHWAY_SCREENED[[input$path_pathway]], PATHWAY_LOW_N)),
         x = "Rank among groups", y = NULL
       ) +
       theme_academic() +
@@ -1084,7 +1192,13 @@ server <- function(input, output, session) {
             strip.text = element_text(colour = COL_FG, face = "bold"))
   })
 
-  output$path_plot <- renderPlot(path_plot(), bg = COL_BG)
+  output$path_plot <- renderPlot(path_plot(), bg = COL_BG, height = function() {
+    n <- tryCatch({
+      d <- pathway_ranks()
+      length(unique(d$group[d$pathway == input$path_pathway]))
+    }, error = function(e) 25)
+    path_height(n)
+  })
 
   path_table_df <- reactive({
     df <- pathway_ranks()
@@ -1095,6 +1209,7 @@ server <- function(input, output, session) {
       Group = group_label(df$group, grouping),
       `Cell lines` = df$n_lines,
       `Panel genes` = df$n_genes,
+      `Low power` = ifelse(df$pathway %in% PATHWAY_LOW_POWER, "yes", ""),
       `Mean score` = round(df$mean_score, 3),
       `Cohen's d (group − others)` = round(df$d, 3),
       `Rank (median, 95% interval)` = format_rank(df$rank_med, df$rank_lo, df$rank_hi)
@@ -1111,6 +1226,59 @@ server <- function(input, output, session) {
     filename = function() paste0("pathway_dependency_", gcol(), ".csv"),
     content = function(file) write.csv(path_table_df(), file, row.names = FALSE)
   )
+
+  path_loo_result <- reactive({
+    cancer <- req(input$cancer)
+    validate(need(cancer != ALL_CANCER, "Choose a group in the sidebar to see the per-gene breakdown."))
+    genes <- unique(PANEL$gene_name[PANEL$pathway == req(input$path_pathway) & PANEL$effect == req(input$path_effect)])
+    raw <- DATA$crispr %>%
+      filter(gene_name %in% !!genes) %>%
+      select(depmap_id, gene_name, dependency) %>%
+      collect()
+    validate(need(nrow(raw) > 0, "No screened genes for this pathway and direction."))
+    res <- pathway_loo(raw, setNames(DATA$meta[[gcol()]], DATA$meta$depmap_id), cancer)
+    validate(need(is.finite(res$d_all), "This group has too few cell lines for a pathway comparison."))
+    res
+  })
+
+  output$path_loo_flag <- renderUI({
+    res <- path_loo_result()
+    n <- nrow(res$genes)
+    if (n < 2) {
+      return(tags$p(class = "text-muted", "Leave-one-out needs at least two screened genes."))
+    }
+    hit <- loo_flag(res$d_all, res$genes$d_without, res$genes$gene_name)
+    if (length(hit) > 0) {
+      tags$p(class = "text-warning", sprintf(
+        "Warning: removing %s moves the pathway d by more than 50%% of its absolute value or flips its sign (pathway d with all %d genes = %.2f).",
+        paste(hit, collapse = ", "), n, res$d_all
+      ))
+    } else {
+      tags$p(class = "text-muted", sprintf(
+        "No single gene drives the result: removing any one of the %d genes keeps the pathway d (%.2f) within 50%% of its absolute value and never flips its sign.",
+        n, res$d_all
+      ))
+    }
+  })
+
+  path_gene_table_df <- reactive({
+    g <- path_loo_result()$genes
+    g <- g[order(-abs(g$change)), ]
+    out <- tibble(
+      Gene = g$gene_name,
+      `Group mean effect` = round(g$mean_group, 3),
+      `Mean effect, others` = round(g$mean_other, 3),
+      `Cohen's d (group − others)` = round(g$d_gene, 3),
+      `Pathway d without this gene` = round(g$d_without, 3),
+      `Change in pathway d` = round(g$change, 3)
+    )
+    names(out)[3] <- paste("Mean effect,", OTHER_TEXT[[gcol()]])
+    out
+  })
+
+  output$path_gene_table <- renderDT({
+    datatable(path_gene_table_df(), rownames = FALSE, options = list(pageLength = 15, scrollX = TRUE))
+  })
 
   # -- GO hierarchy ----------------------------------------------------------------
   #
