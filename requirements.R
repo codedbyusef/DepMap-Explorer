@@ -22,7 +22,8 @@ cran_pkgs <- c(
   "plotly",
   "scales",
   "digest",  # checksums in get_data.R
-  "data.table"  # build-only (preprocess.R)
+  "data.table",  # build-only (preprocess.R)
+  "testthat"  # test-only (tests/)
 )
 
 bioc_pkgs <- c(  # build-only (preprocess.R)
