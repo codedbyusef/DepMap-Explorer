@@ -121,6 +121,69 @@ panel_gene_info <- function(panel, genes, pathways) {
   }))
 }
 
+PATHWAY_EFFECTS <- c("promotes", "suppresses")
+PATHWAY_BOOT_B <- 200
+
+panel_scores <- function(crispr, panel) {
+  sets <- distinct(panel[panel$effect %in% PATHWAY_EFFECTS, c("gene_name", "pathway", "effect")])
+  raw <- crispr %>%
+    filter(gene_name %in% !!unique(sets$gene_name)) %>%
+    select(depmap_id, gene_name, dependency) %>%
+    collect()
+  inner_join(raw, sets, by = "gene_name", relationship = "many-to-many") %>%
+    group_by(depmap_id, pathway, effect) %>%
+    summarise(score = mean(dependency), n_genes = n(), .groups = "drop")
+}
+
+group_vs_others_d <- function(x, grp, levels) {
+  f <- factor(grp, levels)
+  n <- length(x)
+  ng <- tabulate(f, length(levels))
+  sg <- vapply(split(x, f), sum, numeric(1))
+  s2g <- vapply(split(x^2, f), sum, numeric(1))
+  no <- n - ng
+  m1 <- sg / ng
+  m2 <- (sum(x) - sg) / no
+  v1 <- (s2g - ng * m1^2) / (ng - 1)
+  v2 <- ((sum(x^2) - s2g) - no * m2^2) / (no - 1)
+  (m1 - m2) / sqrt(((ng - 1) * v1 + (no - 1) * v2) / (n - 2))
+}
+
+pathway_rank_boot <- function(scores, groups, B = PATHWAY_BOOT_B, seed = 1, min_n = MIN_GROUP_N, level = 0.95) {
+  scores$group <- unname(groups[scores$depmap_id])
+  scores <- scores[!is.na(scores$group), ]
+  alpha <- (1 - level) / 2
+  set.seed(seed)
+  sets <- split(scores, list(scores$pathway, scores$effect), drop = TRUE)
+  bind_rows(lapply(sets, function(s) {
+    n_by <- table(s$group)
+    s <- s[s$group %in% names(n_by)[n_by >= min_n], ]
+    lv <- sort(unique(s$group))
+    if (length(lv) < 2) return(NULL)
+    d_obs <- group_vs_others_d(s$score, s$group, lv)
+    idx_by <- split(seq_len(nrow(s)), factor(s$group, lv))
+    ranks <- matrix(NA_real_, length(lv), B)
+    dmat <- matrix(NA_real_, length(lv), B)
+    for (b in seq_len(B)) {
+      idx <- unlist(lapply(idx_by, function(i) i[sample.int(length(i), replace = TRUE)]), use.names = FALSE)
+      d <- group_vs_others_d(s$score[idx], s$group[idx], lv)
+      dmat[, b] <- d
+      ranks[, b] <- rank(d, ties.method = "average", na.last = "keep")
+    }
+    q <- function(m, p) apply(m, 1, quantile, probs = p, na.rm = TRUE, names = FALSE)
+    tibble(
+      group = lv, pathway = s$pathway[1], effect = s$effect[1],
+      n_lines = as.integer(tabulate(factor(s$group, lv), length(lv))),
+      n_genes = max(s$n_genes),
+      mean_score = unname(vapply(split(s$score, factor(s$group, lv)), mean, numeric(1))),
+      d = unname(d_obs), d_lo = q(dmat, alpha), d_hi = q(dmat, 1 - alpha),
+      rank_lo = q(ranks, alpha), rank_med = q(ranks, 0.5), rank_hi = q(ranks, 1 - alpha)
+    )
+  }))
+}
+
+format_rank <- function(med, lo, hi) sprintf("%s (%s–%s)", round(med, 1), round(lo, 1), round(hi, 1))
+
 pretty_label <- function(x) tools::toTitleCase(gsub("_", " ", x))
 
 format_p <- function(p) formatC(p, format = "e", digits = 1)
@@ -165,6 +228,7 @@ open_data <- function(dir = DATA_DIR) {
   go_edges <- read_parquet(path("go_edges.parquet"))
   list(
     crispr = crispr,
+    panel_scores = panel_scores(crispr, PANEL),
     cn = open_dataset(path("copy_number.parquet")),
     mut = open_dataset(path("mutations.parquet")),
     gene_go = open_dataset(path("gene_go.parquet")),
@@ -328,6 +392,21 @@ ui <- page_sidebar(
       ),
       downloadButton("dl_dep_png", "Download PNG", class = "btn-sm mb-2"),
       withSpinner(plotOutput("dep_plot", height = "auto"), color = "#c9a86a")
+    ),
+
+    nav_panel(
+      "Pathway Dependency",
+      selectInput("path_pathway", "Pathway", choices = PATHWAYS, selected = PATHWAYS[1]),
+      tags$p(
+        class = "small text-muted",
+        "Baseline dependency per group: for each cell line the mean CRISPR score of this pathway's",
+        "experimentally annotated panel genes, split into death-promoting and death-suppressing genes.",
+        "Each group is compared against all others (Cohen's d, group − others; negative = group more dependent).",
+        sprintf("Ranks come from %d bootstrap resamples of the cell lines within each group (95%% percentile interval).", PATHWAY_BOOT_B)
+      ),
+      withSpinner(plotOutput("path_plot", height = "480px"), color = "#c9a86a"),
+      downloadButton("dl_path_csv", "Download CSV (all pathways)", class = "btn-sm my-2"),
+      withSpinner(DTOutput("path_table"), color = "#c9a86a")
     ),
 
     nav_panel(
@@ -961,6 +1040,76 @@ server <- function(input, output, session) {
       ggsave(file, plot = dep_plot(), width = 9, height = dep_height(nrow(panel_effects())) / 100,
              dpi = 200, bg = COL_BG)
     }
+  )
+
+  # -- Pathway dependency ------------------------------------------------------
+
+  pathway_ranks <- reactive({
+    grouping <- gcol()
+    groups <- setNames(DATA$meta[[grouping]], DATA$meta$depmap_id)
+    df <- pathway_rank_boot(DATA$panel_scores, groups)
+    validate(need(nrow(df) > 0, "No group has enough cell lines for a pathway comparison."))
+    df$effect <- factor(df$effect, levels = PATHWAY_EFFECTS)
+    df
+  })
+
+  path_plot <- reactive({
+    df <- pathway_ranks()
+    df <- df[df$pathway == req(input$path_pathway), ]
+    validate(need(nrow(df) > 0, "This pathway has no promoting or suppressing panel genes with enough cell lines."))
+    grouping <- gcol()
+    df$label <- group_label(df$group, grouping)
+    sel <- if (input$cancer != ALL_CANCER) group_label(input$cancer, grouping) else NA
+    df$is_sel <- !is.na(sel) & df$label == sel
+    df$label <- factor(df$label, levels = unique(df$label[order(df$rank_med)]))
+    eff_label <- c(promotes = "Death-promoting genes", suppresses = "Death-suppressing genes")
+    ng <- tapply(df$n_genes, df$effect, max)
+    df$facet <- factor(
+      sprintf("%s (%d genes)", eff_label[as.character(df$effect)], ng[as.character(df$effect)]),
+      levels = sprintf("%s (%d genes)", eff_label[PATHWAY_EFFECTS], ng[PATHWAY_EFFECTS])
+    )
+    ggplot(df, aes(x = rank_med, y = label)) +
+      geom_segment(aes(x = rank_lo, xend = rank_hi, yend = label, colour = is_sel), linewidth = 1) +
+      geom_point(aes(colour = is_sel), size = 2.8) +
+      facet_wrap(~ facet, nrow = 1) +
+      scale_colour_manual(values = c(`TRUE` = COL_GOLD, `FALSE` = COL_NEUTRAL), guide = "none") +
+      scale_x_continuous(breaks = scales::breaks_width(5)) +
+      labs(
+        title = paste0("Baseline dependency by pathway: ", input$path_pathway, " (", pretty_label(grouping), ")"),
+        subtitle = sprintf("Rank 1 = most dependent group (most negative Cohen's d, group − others). Bars: 95%% bootstrap interval over %d resamples.", PATHWAY_BOOT_B),
+        x = "Rank among groups", y = NULL
+      ) +
+      theme_academic() +
+      theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line(colour = "#2a2e36"),
+            strip.text = element_text(colour = COL_FG, face = "bold"))
+  })
+
+  output$path_plot <- renderPlot(path_plot(), bg = COL_BG)
+
+  path_table_df <- reactive({
+    df <- pathway_ranks()
+    grouping <- gcol()
+    tibble(
+      Pathway = df$pathway,
+      Effect = as.character(df$effect),
+      Group = group_label(df$group, grouping),
+      `Cell lines` = df$n_lines,
+      `Panel genes` = df$n_genes,
+      `Mean score` = round(df$mean_score, 3),
+      `Cohen's d (group − others)` = round(df$d, 3),
+      `Rank (median, 95% interval)` = format_rank(df$rank_med, df$rank_lo, df$rank_hi)
+    ) %>%
+      arrange(Pathway, Effect, df$rank_med)
+  })
+
+  output$path_table <- renderDT({
+    datatable(path_table_df(), rownames = FALSE, filter = "top",
+              options = list(pageLength = 15, scrollX = TRUE))
+  })
+
+  output$dl_path_csv <- downloadHandler(
+    filename = function() paste0("pathway_dependency_", gcol(), ".csv"),
+    content = function(file) write.csv(path_table_df(), file, row.names = FALSE)
   )
 
   # -- GO hierarchy ----------------------------------------------------------------
