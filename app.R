@@ -49,6 +49,9 @@ MIN_GROUP_N <- 5
 LOW_POWER_N <- 15
 OTHER_TEXT <- c(lineage = "other lineages", histology = "other histology groups")
 ESSENTIAL_CUT <- -0.5
+FRAC_GROUP_COL <- sprintf("Fraction of group lines with score below %s", ESSENTIAL_CUT)
+FRAC_OTHER_COL <- sprintf("Fraction of other lines with score below %s", ESSENTIAL_CUT)
+AGG_CACHE <- new.env()
 # DepMap's discretized copy-number calls (log2(CN ratio + 1) scale, diploid ~ 1):
 # heterozygous loss is (0.521, 0.731], deep deletion is <= 0.521. Any loss call
 # is therefore <= 0.7311832. Source: DepMap forum, "Defining deep deletions and
@@ -81,12 +84,16 @@ MSG_SPECIFICITY_ALL <- paste(
 GO_ONTOLOGIES <- c("Biological Process" = "BP", "Cellular Component" = "CC")
 CELL_DEATH_ROOT <- "GO:0008219"
 
+LABEL_NO_ANNOTATION <- "Not in cell-death panel (no annotation)"
+LABEL_COMMON_ESSENTIAL <- "Not in cell-death panel (common essential)"
+
 EFFECT_COLOURS <- c(
   "promotes" = "#e05d5d",
   "suppresses" = "#4da3e0",
   "regulates" = "#b8b4aa",
   "mixed" = "#f0a030",
-  "added gene" = "#8f98a3"
+  setNames("#8f98a3", LABEL_NO_ANNOTATION),
+  setNames("#6f7a8c", LABEL_COMMON_ESSENTIAL)
 )
 PANEL_EFFECTS <- c("promotes", "suppresses", "mixed", "regulates")
 PANEL_FILE <- "cell_death_panel.csv"
@@ -122,7 +129,11 @@ wrap_text <- function(x, width = 95) {
   paste(unlist(lapply(strsplit(x, "\n", fixed = TRUE)[[1]], strwrap, width = width)), collapse = "\n")
 }
 
-panel_gene_info <- function(panel, genes, pathways) {
+unannotated_label <- function(genes, common_essentials) {
+  ifelse(genes %in% common_essentials, LABEL_COMMON_ESSENTIAL, LABEL_NO_ANNOTATION)
+}
+
+panel_gene_info <- function(panel, genes, pathways, common_essentials = character()) {
   bind_rows(lapply(genes, function(g) {
     rows <- panel[panel$gene_name == g, ]
     if (any(rows$pathway %in% pathways)) rows <- rows[rows$pathway %in% pathways, ]
@@ -131,10 +142,46 @@ panel_gene_info <- function(panel, genes, pathways) {
     abbr[is.na(abbr)] <- rows$pathway[is.na(abbr)]
     tibble(
       gene_name = g,
-      effect = if (length(eff) == 0) "added gene" else if (length(eff) == 1) eff else "mixed",
+      effect = if (length(eff) == 0) unannotated_label(g, common_essentials) else if (length(eff) == 1) eff else "mixed",
       pathways = paste(abbr, collapse = ", ")
     )
   }))
+}
+
+panel_annotation <- function(panel, genes) {
+  collapsed <- panel[panel$gene_name %in% genes, ] %>%
+    group_by(gene_name) %>%
+    summarise(Pathway = paste(pathway, collapse = ", "), Direction = paste(effect, collapse = ", "), .groups = "drop")
+  out <- left_join(tibble(gene_name = genes), collapsed, by = "gene_name")
+  out$Pathway[is.na(out$Pathway)] <- ""
+  out$Direction[is.na(out$Direction)] <- ""
+  out
+}
+
+filter_ranking <- function(df, panel_only, panel_genes, dep_only, cut, excl_ce, common_essentials) {
+  if (panel_only) df <- df[df$gene_name %in% panel_genes, ]
+  if (dep_only) df <- df[!is.na(df$mean_effect) & df$mean_effect < cut, ]
+  if (excl_ce) df <- df[!df$gene_name %in% common_essentials, ]
+  df
+}
+
+score_aggregate <- function(x, cut) {
+  x %>%
+    group_by(gene_name) %>%
+    summarise(n = n(), n_below = sum(as.integer(dependency < cut)), total = sum(dependency)) %>%
+    collect()
+}
+
+group_vs_other_stats <- function(all_agg, grp_agg) {
+  m <- left_join(grp_agg, all_agg, by = "gene_name", suffix = c("_g", "_a"))
+  n_o <- m$n_a - m$n_g
+  has_other <- n_o > 0
+  tibble(
+    gene_name = m$gene_name,
+    frac_group = m$n_below_g / m$n_g,
+    frac_other = ifelse(has_other, (m$n_below_a - m$n_below_g) / n_o, NA_real_),
+    mean_diff = m$total_g / m$n_g - ifelse(has_other, (m$total_a - m$total_g) / n_o, NA_real_)
+  )
 }
 
 PATHWAY_EFFECTS <- c("promotes", "suppresses")
@@ -425,10 +472,10 @@ ui <- page_sidebar(
     checkboxInput("overlay", "Split by WT vs Altered", value = TRUE),
     if (!is.null(DATA$common_essentials)) {
       tagList(
-        checkboxInput("excl_ce", "Exclude common-essential genes", value = FALSE),
+        checkboxInput("excl_ce", "Exclude common-essential genes from the group-mean downloads", value = FALSE),
         tags$p(
           class = "small text-muted",
-          "Applies to Gene Rankings and the group-mean downloads. GO enrichment is precomputed and unaffected."
+          "Applies to the group-mean downloads only. The Gene Rankings tab has its own setting. GO enrichment is precomputed and unaffected."
         )
       )
     },
@@ -526,6 +573,12 @@ ui <- page_sidebar(
         class = "small text-muted",
         "Every screened gene in the selected cancer type, ranked by the sidebar's",
         "\"Rank genes by\" setting (most dependent first). Click a row to make it the selected gene."
+      ),
+      layout_columns(
+        col_widths = c(4, 4, 4),
+        checkboxInput("rank_panel_only", "Cell-death panel genes only", value = FALSE),
+        checkboxInput("rank_dep_only", sprintf("Only genes the group depends on (mean below %s)", ESSENTIAL_CUT), value = TRUE),
+        checkboxInput("rank_excl_ce", "Exclude common-essential genes", value = TRUE)
       ),
       sliderInput("rank_label_n", "Label the top genes", min = 0, max = 50, value = 15, step = 5),
       withSpinner(plotOutput("rank_plot", height = "420px"), color = "#c9a86a"),
@@ -882,25 +935,51 @@ server <- function(input, output, session) {
         filter(group == cancer) %>%
         transmute(gene_name, n = n_lineage, mean_effect, median_effect, frac_dependent, cohen_d, q)
     }
-    df <- filter(df, !gene_name %in% ce_genes())
     validate(need(nrow(df) > 0, "No genes for this group (groups need at least 5 cell lines)."))
+    df <- filter_ranking(df, isTRUE(input$rank_panel_only), PANEL$gene_name, isTRUE(input$rank_dep_only),
+                         ESSENTIAL_CUT, isTRUE(input$rank_excl_ce), DATA$common_essentials)
+    validate(need(nrow(df) > 0, "No genes pass the current filters."))
     df$score <- if (metric == "dependency") df$mean_effect else df$cohen_d
     df %>% arrange(score) %>% mutate(rank = row_number())
   })
 
+  split_stats <- reactive({
+    cancer <- req(input$cancer)
+    grouping <- gcol()
+    all_ids <- if (cancer == ALL_CANCER) DATA$meta$depmap_id else DATA$meta$depmap_id[!is.na(DATA$meta[[grouping]])]
+    key <- if (cancer == ALL_CANCER) "all" else grouping
+    if (is.null(AGG_CACHE[[key]])) {
+      AGG_CACHE[[key]] <- score_aggregate(filter(DATA$crispr, depmap_id %in% !!all_ids), ESSENTIAL_CUT)
+    }
+    all_agg <- AGG_CACHE[[key]]
+    if (cancer == ALL_CANCER) return(group_vs_other_stats(all_agg, all_agg))
+    grp_ids <- DATA$meta$depmap_id[!is.na(DATA$meta[[grouping]]) & DATA$meta[[grouping]] == cancer]
+    group_vs_other_stats(all_agg, score_aggregate(filter(DATA$crispr, depmap_id %in% !!grp_ids), ESSENTIAL_CUT))
+  })
+
   rank_table_df <- reactive({
     df <- ranking_df()
+    ann <- panel_annotation(PANEL, df$gene_name)
+    sp <- split_stats()[match(df$gene_name, split_stats()$gene_name), ]
     out <- tibble(
       Rank = df$rank,
       Gene = df$gene_name,
+      Pathway = ann$Pathway,
+      Direction = ann$Direction,
+      `Common essential` = ifelse(df$gene_name %in% DATA$common_essentials, "yes", "no"),
       `Mean effect` = round(df$mean_effect, 3),
       `Median effect` = round(df$median_effect, 3),
       `% lines dependent` = round(100 * df$frac_dependent, 1),
+      !!FRAC_GROUP_COL := round(sp$frac_group, 3),
+      !!FRAC_OTHER_COL := round(sp$frac_other, 3),
+      `Mean effect, group minus others` = round(sp$mean_diff, 3),
       `Cohen's d (group − others; negative = group more dependent)` = round(df$cohen_d, 3),
       `q (Welch, BH)` = signif(df$q, 3),
       `Cell lines` = df$n
     )
-    if (input$cancer == ALL_CANCER) out <- select(out, -starts_with("Cohen's d"), -`q (Welch, BH)`)
+    if (input$cancer == ALL_CANCER) {
+      out <- select(out, -starts_with("Cohen's d"), -`q (Welch, BH)`, -all_of(FRAC_OTHER_COL), -`Mean effect, group minus others`)
+    }
     out
   })
 
@@ -1055,7 +1134,7 @@ server <- function(input, output, session) {
         validate(need(any(df$tested), "No precomputed test for this group (groups need at least 5 cell lines)."))
       }
     }
-    left_join(df, panel_gene_info(PANEL, df$gene_name, input$dep_pathways), by = "gene_name")
+    left_join(df, panel_gene_info(PANEL, df$gene_name, input$dep_pathways, DATA$common_essentials), by = "gene_name")
   })
 
   dep_plot <- reactive({
@@ -1647,6 +1726,9 @@ server <- function(input, output, session) {
     updateCheckboxInput(session, "overlay", value = TRUE)
     updateRadioButtons(session, "rank_by", selected = DEFAULT_RANK)
     updateCheckboxInput(session, "go_death", value = TRUE)
+    updateCheckboxInput(session, "rank_panel_only", value = FALSE)
+    updateCheckboxInput(session, "rank_dep_only", value = TRUE)
+    updateCheckboxInput(session, "rank_excl_ce", value = TRUE)
   })
 }
 
