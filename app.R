@@ -594,17 +594,25 @@ ui <- page_sidebar(
         "Every screened gene in the selected cancer type, ranked by the sidebar's",
         "\"Rank genes by\" setting (most dependent first). Click a row to make it the selected gene."
       ),
-      layout_columns(
-        col_widths = c(4, 4, 4),
+      tags$style(HTML(
+        ".rank-filters { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr)); gap: 0.25rem 1.5rem; align-items: start; margin-bottom: 0.5rem; }",
+        ".rank-filters .shiny-input-container { width: auto; max-width: 100%; margin: 0; }",
+        ".rank-filters .checkbox { margin: 0; }",
+        ".rank-filters .checkbox label { display: flex; align-items: flex-start; gap: 0.5rem; margin: 0; }",
+        ".rank-filters .checkbox input { flex: none; margin-top: 0.3em; }",
+        ".rank-filters .checkbox span { min-width: 0; overflow-wrap: anywhere; }"
+      )),
+      tags$div(
+        class = "rank-filters",
         checkboxInput("rank_panel_only", "Cell-death panel genes only", value = FALSE),
         checkboxInput("rank_dep_only", sprintf("Only genes the group depends on (mean below %s)", ESSENTIAL_CUT), value = TRUE),
-        checkboxInput("rank_excl_ce", "Exclude common-essential genes", value = TRUE)
-      ),
-      conditionalPanel(
-        condition = sprintf("input.cancer !== '%s'", ALL_CANCER),
-        layout_columns(
-          col_widths = c(6, 6),
-          checkboxInput("rank_neg_d", "Only genes more dependent in this group (Cohen's d below 0)", value = TRUE),
+        checkboxInput("rank_excl_ce", "Exclude common-essential genes", value = TRUE),
+        conditionalPanel(
+          condition = sprintf("input.cancer !== '%s'", ALL_CANCER),
+          checkboxInput("rank_neg_d", "Only genes more dependent in this group (Cohen's d below 0)", value = TRUE)
+        ),
+        conditionalPanel(
+          condition = sprintf("input.cancer !== '%s'", ALL_CANCER),
           checkboxInput("rank_q_only", sprintf("Only genes with q below %s", Q_FILTER_CUT), value = FALSE)
         )
       ),
