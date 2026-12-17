@@ -48,6 +48,10 @@ Run `Rscript get_data.R` first so the Parquet files go into the bundle, then `rs
 - The project spec gives TP53 d = 1.83 and PTEN d = 0.63 as positive controls. The app gives TP53 d = -1.76 and PTEN d = -0.40 on 24Q4 (-1.65 and -0.49 on 22Q2). I tried mutation-only, mutation or copy loss at several cutoffs, and copy loss only, on 22Q2 and on 24Q4. TP53 stays between -1.55 and -1.76 and PTEN between -0.06 and -0.71. The sign differs from the spec (the app uses altered minus WT) and no definition reaches 1.83, so the controls are not validated and the spec's source is unknown.
 - The GO enrichment cutoffs are an analysis choice with no single right value. With q < 0.05, d <= -0.3, -0.5 and -0.8 gave significant cell death terms in 10, 9 and 13 of 25 lineages on 22Q2. Stricter cutoffs find more lineages because the gene sets get smaller and more specific. The shipped data use d <= -0.5 for the specificity ranking and mean score <= -0.5 for the dependency ranking.
 
+## Data release status
+
+The rebuilt GO parquet files are not in release data-24Q4-v2, so a fresh clone needs a new data release before the cell-death panel and GO views match this branch.
+
 ## Data license
 
 The data are derived from DepMap (Broad Institute, https://depmap.org) under CC BY 4.0, with changes described in [data/README.md](data/README.md).

@@ -66,3 +66,5 @@ Only the server logic and plot rendering (via `ggsave`) have been checked headle
 ## Repo
 
 Default branch is `main`, remote `origin` is `github.com/codedbyusef/DepMap-Explorer` (public). `data/` holds only a README in git. The Parquet files are gitignored and built with `preprocess.R`.
+
+The rebuilt GO parquet files are not in release data-24Q4-v2, so a fresh clone needs a new data release before the cell-death panel and GO views match this branch.
