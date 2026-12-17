@@ -158,11 +158,31 @@ panel_annotation <- function(panel, genes) {
   out
 }
 
-filter_ranking <- function(df, panel_only, panel_genes, dep_only, cut, excl_ce, common_essentials) {
-  if (panel_only) df <- df[df$gene_name %in% panel_genes, ]
-  if (dep_only) df <- df[!is.na(df$mean_effect) & df$mean_effect < cut, ]
-  if (excl_ce) df <- df[!df$gene_name %in% common_essentials, ]
+Q_FILTER_CUT <- 0.05
+
+filter_ranking <- function(df, panel_only, panel_genes, dep_only, cut, excl_ce, common_essentials,
+                           neg_d = FALSE, q_only = FALSE, all_types = FALSE) {
+  removed <- c(panel = NA_integer_, dependency = NA_integer_, d = NA_integer_, q = NA_integer_, essential = NA_integer_)
+  step <- function(df, name, keep) {
+    removed[[name]] <<- sum(!keep)
+    df[keep, ]
+  }
+  if (panel_only) df <- step(df, "panel", df$gene_name %in% panel_genes)
+  if (dep_only) df <- step(df, "dependency", !is.na(df$mean_effect) & df$mean_effect < cut)
+  if (neg_d && !all_types) df <- step(df, "d", !is.na(df$cohen_d) & df$cohen_d < 0)
+  if (q_only && !all_types) df <- step(df, "q", !is.na(df$q) & df$q < Q_FILTER_CUT)
+  if (excl_ce) df <- step(df, "essential", !df$gene_name %in% common_essentials)
+  attr(df, "removed") <- removed
   df
+}
+
+filter_removed_text <- function(removed) {
+  labels <- c(panel = "panel only", dependency = "dependency requirement", d = "d below 0",
+              q = "q below 0.05", essential = "common-essential exclusion")
+  on <- !is.na(removed)
+  if (!any(on)) return("No filters are on.")
+  paste0("Rows removed, in the order applied: ",
+         paste(sprintf("%s %s", labels[names(removed)[on]], format(removed[on], big.mark = ",", trim = TRUE)), collapse = "; "), ".")
 }
 
 score_aggregate <- function(x, cut) {
@@ -580,6 +600,15 @@ ui <- page_sidebar(
         checkboxInput("rank_dep_only", sprintf("Only genes the group depends on (mean below %s)", ESSENTIAL_CUT), value = TRUE),
         checkboxInput("rank_excl_ce", "Exclude common-essential genes", value = TRUE)
       ),
+      conditionalPanel(
+        condition = sprintf("input.cancer !== '%s'", ALL_CANCER),
+        layout_columns(
+          col_widths = c(6, 6),
+          checkboxInput("rank_neg_d", "Only genes more dependent in this group (Cohen's d below 0)", value = TRUE),
+          checkboxInput("rank_q_only", sprintf("Only genes with q below %s", Q_FILTER_CUT), value = FALSE)
+        )
+      ),
+      tags$p(class = "small text-muted", textOutput("rank_removed")),
       sliderInput("rank_label_n", "Label the top genes", min = 0, max = 50, value = 15, step = 5),
       withSpinner(plotOutput("rank_plot", height = "420px"), color = "#c9a86a"),
       downloadButton("dl_rank_csv", "Download CSV", class = "btn-sm my-2"),
@@ -937,11 +966,18 @@ server <- function(input, output, session) {
     }
     validate(need(nrow(df) > 0, "No genes for this group (groups need at least 5 cell lines)."))
     df <- filter_ranking(df, isTRUE(input$rank_panel_only), PANEL$gene_name, isTRUE(input$rank_dep_only),
-                         ESSENTIAL_CUT, isTRUE(input$rank_excl_ce), DATA$common_essentials)
+                         ESSENTIAL_CUT, isTRUE(input$rank_excl_ce), DATA$common_essentials,
+                         neg_d = isTRUE(input$rank_neg_d), q_only = isTRUE(input$rank_q_only),
+                         all_types = cancer == ALL_CANCER)
+    removed <- attr(df, "removed")
     validate(need(nrow(df) > 0, "No genes pass the current filters."))
     df$score <- if (metric == "dependency") df$mean_effect else df$cohen_d
-    df %>% arrange(score) %>% mutate(rank = row_number())
+    df <- df %>% arrange(score) %>% mutate(rank = row_number())
+    attr(df, "removed") <- removed
+    df
   })
+
+  output$rank_removed <- renderText(filter_removed_text(attr(ranking_df(), "removed")))
 
   split_stats <- reactive({
     cancer <- req(input$cancer)
@@ -1729,6 +1765,8 @@ server <- function(input, output, session) {
     updateCheckboxInput(session, "rank_panel_only", value = FALSE)
     updateCheckboxInput(session, "rank_dep_only", value = TRUE)
     updateCheckboxInput(session, "rank_excl_ce", value = TRUE)
+    updateCheckboxInput(session, "rank_neg_d", value = TRUE)
+    updateCheckboxInput(session, "rank_q_only", value = FALSE)
   })
 }
 

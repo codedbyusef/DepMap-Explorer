@@ -107,3 +107,60 @@ test_that("arrow aggregate matches the in-memory aggregate on real data", {
   expect_equal(r$n_below, sum(raw$dependency < -0.5))
   expect_equal(r$total, sum(raw$dependency))
 })
+
+fake_stats <- function() {
+  data.frame(
+    gene_name = c("A", "B", "C", "D"),
+    mean_effect = c(-1, -1, -1, -1),
+    cohen_d = c(-0.8, 0.4, -0.3, NA),
+    q = c(0.01, 0.001, 0.2, 0.5),
+    stringsAsFactors = FALSE
+  )
+}
+
+test_that("negative-d filter removes a gene with positive d", {
+  skip_if_not(have_app)
+  f <- get_app("filter_ranking")
+  out <- f(fake_stats(), FALSE, character(), FALSE, -0.5, FALSE, character(), neg_d = TRUE)
+  expect_equal(out$gene_name, c("A", "C"))
+  expect_equal(attr(out, "removed")[["d"]], 2L)
+  expect_equal(nrow(f(fake_stats(), FALSE, character(), FALSE, -0.5, FALSE, character(), neg_d = FALSE)), 4)
+})
+
+test_that("q filter removes a gene with q above 0.05 only when on", {
+  skip_if_not(have_app)
+  f <- get_app("filter_ranking")
+  on <- f(fake_stats(), FALSE, character(), FALSE, -0.5, FALSE, character(), q_only = TRUE)
+  expect_equal(on$gene_name, c("A", "B"))
+  expect_false("C" %in% on$gene_name)
+  off <- f(fake_stats(), FALSE, character(), FALSE, -0.5, FALSE, character(), q_only = FALSE)
+  expect_true("C" %in% off$gene_name)
+})
+
+test_that("both filters are ignored for All Cancer Types", {
+  skip_if_not(have_app)
+  f <- get_app("filter_ranking")
+  pan <- fake_stats()
+  pan$cohen_d <- NA_real_
+  pan$q <- NA_real_
+  out <- f(pan, FALSE, character(), FALSE, -0.5, FALSE, character(), neg_d = TRUE, q_only = TRUE, all_types = TRUE)
+  expect_equal(nrow(out), 4)
+  expect_true(all(is.na(attr(out, "removed")[c("d", "q")])))
+})
+
+test_that("new filters combine with the existing ones and report removed counts in order", {
+  skip_if_not(have_app)
+  f <- get_app("filter_ranking")
+  df <- data.frame(
+    gene_name = c("A", "B", "C", "D", "E", "F"),
+    mean_effect = c(-1, -1, -1, -0.2, -1, -1),
+    cohen_d = c(-1, 0.5, -1, -1, -1, -1),
+    q = c(0.01, 0.01, 0.3, 0.01, 0.01, 0.01),
+    stringsAsFactors = FALSE
+  )
+  out <- f(df, TRUE, c("A", "B", "C", "D", "E"), TRUE, -0.5, TRUE, "E", neg_d = TRUE, q_only = TRUE)
+  expect_equal(out$gene_name, "A")
+  expect_equal(unname(attr(out, "removed")), c(1L, 1L, 1L, 1L, 1L))
+  expect_match(get_app("filter_removed_text")(attr(out, "removed")), "d below 0 1")
+  expect_equal(get_app("filter_removed_text")(c(panel = NA_integer_, dependency = NA_integer_, d = NA_integer_, q = NA_integer_, essential = NA_integer_)), "No filters are on.")
+})
