@@ -57,13 +57,20 @@ AGG_CACHE <- new.env()
 # is therefore <= 0.7311832. Source: DepMap forum, "Defining deep deletions and
 # amplifications" and "Classifying copy number alterations".
 CN_LOSS_CUT <- 0.7311832
-COL_ESSENTIAL <- "#e05d5d"
-COL_NEUTRAL <- "#9aa0a6"
-COL_GROWTH <- "#6f9fd8"
-COL_BG <- "#15171c"
-COL_FG <- "#e4e2dd"
-COL_GOLD <- "#c9a86a"
-COL_CELL_DEATH <- "#f0a030"
+# Colours. Deep blue and sky are sampled from the Moffitt logo; the rest are
+# neutrals plus amber and red where a chart needs a second meaning. The matching
+# interface colours are in www/app.css.
+COL_ACCENT <- "#005B9E"
+COL_SKY <- "#5EB0D9"
+COL_ESSENTIAL <- COL_ACCENT
+COL_NEUTRAL <- "#9a9aa0"
+COL_GROWTH <- "#c9780f"
+COL_BG <- "#ffffff"
+COL_FG <- "#171717"
+COL_FG2 <- "#525252"
+COL_GRID <- "#ececee"
+COL_VIOLIN <- "#e8f1f8"
+COL_CELL_DEATH <- "#c9780f"
 
 DATA_DIR <- "data"
 
@@ -88,12 +95,12 @@ LABEL_NO_ANNOTATION <- "Not in cell-death panel (no annotation)"
 LABEL_COMMON_ESSENTIAL <- "Not in cell-death panel (common essential)"
 
 EFFECT_COLOURS <- c(
-  "promotes" = "#e05d5d",
-  "suppresses" = "#4da3e0",
-  "regulates" = "#b8b4aa",
-  "mixed" = "#f0a030",
-  setNames("#8f98a3", LABEL_NO_ANNOTATION),
-  setNames("#6f7a8c", LABEL_COMMON_ESSENTIAL)
+  "promotes" = "#c0392f",
+  "suppresses" = COL_ACCENT,
+  "regulates" = "#2a8c82",
+  "mixed" = "#c9780f",
+  setNames("#9a9aa0", LABEL_NO_ANNOTATION),
+  setNames("#4a4a50", LABEL_COMMON_ESSENTIAL)
 )
 PANEL_EFFECTS <- c("promotes", "suppresses", "mixed", "regulates")
 PANEL_FILE <- "cell_death_panel.csv"
@@ -403,17 +410,63 @@ theme_academic <- function() {
       panel.background = element_rect(fill = COL_BG, colour = NA),
       panel.grid.minor = element_blank(),
       panel.grid.major.x = element_blank(),
-      panel.grid.major.y = element_line(colour = "#2a2e36"),
+      panel.grid.major.y = element_line(colour = COL_GRID),
       text = element_text(colour = COL_FG),
-      axis.text = element_text(colour = "#b8b4aa"),
+      axis.text = element_text(colour = COL_FG2),
       plot.title.position = "plot",
-      plot.title = element_text(face = "bold"),
-      plot.subtitle = element_text(colour = "#b8b4aa"),
-      plot.caption = element_text(colour = "#b8b4aa", hjust = 0, size = 10),
+      plot.title = element_text(size = 16, margin = margin(b = 4)),
+      plot.subtitle = element_text(colour = COL_FG2),
+      plot.caption = element_text(colour = COL_FG2, hjust = 0, size = 10),
       plot.caption.position = "plot",
       legend.background = element_rect(fill = COL_BG, colour = NA),
       legend.key = element_rect(fill = COL_BG, colour = NA)
     )
+}
+
+# The essential cutoff, drawn the same way on every plot of CRISPR scores.
+cutoff_line <- function(axis = c("y", "x")) {
+  axis <- match.arg(axis)
+  text <- sprintf("Essential cutoff \u2212%s", abs(ESSENTIAL_CUT))
+  if (axis == "y") {
+    list(
+      geom_hline(yintercept = ESSENTIAL_CUT, linetype = "dashed", colour = COL_ACCENT, linewidth = 0.5),
+      annotate("text", x = Inf, y = ESSENTIAL_CUT, label = text, hjust = 1, vjust = -0.6, colour = COL_ACCENT, size = 3.4)
+    )
+  } else {
+    list(
+      geom_vline(xintercept = ESSENTIAL_CUT, linetype = "dashed", colour = COL_ACCENT, linewidth = 0.5),
+      annotate("text", x = ESSENTIAL_CUT, y = Inf, label = text, vjust = -0.6, colour = COL_ACCENT, size = 3.4),
+      coord_cartesian(clip = "off")
+    )
+  }
+}
+
+# Pick a position for each GO map label so that no two overlap at the default
+# zoom. Labels come in priority order; one that fits nowhere is left out (its
+# point keeps the hover text). `per_px` is data units per screen pixel.
+place_labels <- function(x, y, text, per_px, char_px = 6.4, height_px = 17, side_px = 14) {
+  boxes <- matrix(numeric(), 0, 4)
+  pos <- rep(NA_character_, length(x))
+  for (i in seq_along(x)) {
+    w <- nchar(text[i]) * char_px * per_px
+    h <- height_px * per_px
+    o <- side_px * per_px
+    try_boxes <- list(
+      "top center" = c(x[i] - w / 2, x[i] + w / 2, y[i], y[i] + h),
+      "bottom center" = c(x[i] - w / 2, x[i] + w / 2, y[i] - h, y[i]),
+      "middle right" = c(x[i] + o, x[i] + o + w, y[i] - h / 2, y[i] + h / 2),
+      "middle left" = c(x[i] - o - w, x[i] - o, y[i] - h / 2, y[i] + h / 2)
+    )
+    for (p in names(try_boxes)) {
+      b <- try_boxes[[p]]
+      if (!any(boxes[, 1] < b[2] & boxes[, 2] > b[1] & boxes[, 3] < b[4] & boxes[, 4] > b[3])) {
+        pos[i] <- p
+        boxes <- rbind(boxes, b)
+        break
+      }
+    }
+  }
+  pos
 }
 
 # Two-group comparison of WT vs altered lines. Returns NULL when either group
@@ -461,168 +514,193 @@ app_theme <- bs_theme(
   version = 5,
   bg = COL_BG,
   fg = COL_FG,
-  primary = "#c9a86a",
-  secondary = "#5b6470",
-  base_font = bslib::font_collection("Georgia", "serif"),
-  heading_font = bslib::font_collection("Georgia", "serif")
+  primary = COL_ACCENT,
+  secondary = COL_FG2,
+  warning = "#8a5200",
+  base_font = bslib::font_collection("IBM Plex Sans", "Helvetica Neue", "Arial", "sans-serif"),
+  heading_font = bslib::font_collection("IBM Plex Sans", "Helvetica Neue", "Arial", "sans-serif")
 )
 
+spin <- function(x) withSpinner(x, color = COL_ACCENT)
+
+# Method notes, closed by default so results come first.
+method_note <- function(...) {
+  tags$details(class = "method", tags$summary("How this is calculated"), tags$p(...))
+}
+
 ui <- page_sidebar(
-  title = "DepMap Explorer",
+  title = tags$div(class = "app-title", "DepMap Explorer", tags$span("DepMap Public 24Q4")),
+  window_title = "DepMap Explorer",
   theme = app_theme,
+  fillable = FALSE,
   sidebar = sidebar(
-    width = 300,
-    selectInput("group_by", "Group by", choices = GROUP_CHOICES, selected = DEFAULT_GROUPING),
-    selectInput(
-      "cancer", "Group",
-      choices = c("Loading..." = ""),
-      selected = ""
+    width = 280,
+    tags$div(
+      class = "side-group",
+      selectInput("group_by", "Group by", choices = GROUP_CHOICES, selected = DEFAULT_GROUPING),
+      selectInput(
+        "cancer", "Group",
+        choices = c("Loading..." = ""),
+        selected = ""
+      ),
+      uiOutput("group_note")
     ),
-    uiOutput("group_note"),
-    selectizeInput(
-      "gene", "Gene",
-      choices = NULL,
-      selected = DEFAULT_GENE,
-      options = list(
-        placeholder = "Type to search gene symbol",
-        openOnFocus = FALSE,
-        maxOptions = 50
-      )
-    ),
-    checkboxInput("overlay", "Split by WT vs Altered", value = TRUE),
-    if (!is.null(DATA$common_essentials)) {
-      tagList(
-        checkboxInput("excl_ce", "Exclude common-essential genes from the group-mean downloads", value = FALSE),
-        tags$p(
-          class = "small text-muted",
-          "Applies to the group-mean downloads only. The Gene Rankings tab has its own setting. GO enrichment is precomputed and unaffected."
+    tags$div(
+      class = "side-group",
+      selectizeInput(
+        "gene", "Gene",
+        choices = NULL,
+        selected = DEFAULT_GENE,
+        options = list(
+          placeholder = "Type to search gene symbol",
+          openOnFocus = FALSE,
+          maxOptions = 50
         )
-      )
-    },
-    radioButtons("rank_by", "Rank genes by", choices = RANK_CHOICES, selected = DEFAULT_RANK),
-    tags$p(
-      class = "small text-muted",
-      "Used by the Gene Rankings, Dependency Plot and GO Hierarchy tabs."
+      ),
+      checkboxInput("overlay", "Split by WT vs Altered", value = TRUE)
     ),
-    actionButton("reset", "Reset to defaults", class = "btn-outline-secondary w-100"),
-    tags$hr(),
-    tags$small(
-      paste0("Altered = mutation call present OR log2 copy number <= ", CN_LOSS_CUT, "."),
-      "Scores: below −0.5 essential, above 0 growth benefit."
-    )
+    tags$div(
+      class = "side-group",
+      radioButtons("rank_by", "Rank genes by", choices = RANK_CHOICES, selected = DEFAULT_RANK)
+    ),
+    actionButton("reset", "Reset to defaults", class = "btn-sm btn-outline-secondary w-100")
   ),
-  navset_card_tab(
+  tags$head(tags$link(rel = "stylesheet", href = "app.css")),
+  navset_card_underline(
     id = "tabs",
-    footer = tags$small(class = "text-muted px-3", paste("Cell death panel:", paste(PANEL_INFO[1:4], collapse = "; "))),
 
     nav_panel(
       "Dependency Plot",
-      checkboxGroupInput("dep_pathways", "Pathways", choices = PATHWAY_CHOICES, selected = PATHWAYS, inline = TRUE),
-      checkboxGroupInput(
-        "dep_effect", "Effect on cell death (from GO positive / negative regulation terms)",
-        choices = PANEL_EFFECTS, selected = PANEL_EFFECTS, inline = TRUE
+      tags$div(
+        class = "controls",
+        checkboxGroupInput("dep_pathways", "Pathways", choices = PATHWAY_CHOICES, selected = PATHWAYS, inline = TRUE),
+        tags$div(
+          class = "controls-split",
+          checkboxGroupInput(
+            "dep_effect", "Effect on cell death (from GO positive / negative regulation terms)",
+            choices = PANEL_EFFECTS, selected = PANEL_EFFECTS, inline = TRUE
+          ),
+          sliderInput("dep_top_n", "Genes shown (lowest q first)", min = 5, max = 100,
+                      value = DEFAULT_TOP_N, step = 5, ticks = FALSE)
+        ),
+        tags$div(
+          class = "controls-genes",
+          selectizeInput(
+            "dep_genes", "Genes on the plot",
+            choices = NULL, multiple = TRUE, width = "100%",
+            options = list(placeholder = "Type to add any gene", maxOptions = 50)
+          ),
+          actionButton("dep_canonical", "Canonical cell-death genes", class = "btn-sm btn-outline-secondary")
+        )
       ),
-      sliderInput("dep_top_n", "Genes shown (lowest q first)", min = 5, max = 100,
-                  value = DEFAULT_TOP_N, step = 5),
-      selectizeInput(
-        "dep_genes", "Genes on the plot",
-        choices = NULL, multiple = TRUE, width = "100%",
-        options = list(placeholder = "Type to add any gene", maxOptions = 50)
-      ),
-      actionButton("dep_canonical", "Canonical cell-death genes", class = "btn-sm btn-outline-secondary mb-2"),
-      tags$p(
-        class = "small text-muted",
+      spin(plotOutput("dep_plot", height = "auto")),
+      tags$div(class = "actions", downloadButton("dl_dep_png", "Download PNG", class = "btn-sm")),
+      method_note(
         "The panel holds genes with experimental GO annotations (EXP, IDA, IMP, IGI, IEP) to the cell death pathways above.",
         "Changing the pathways, effects, number of genes or group reselects the panel genes with the lowest q (the highest mean effect rank with All Cancer Types) and keeps any extra genes you added.",
         paste0("q-values: ", Q_TEST_LABEL, ", the same values as Gene Rankings. The sidebar's \"Rank genes by\""),
-        "switches between Cohen's d, group − others (specificity) and the mean CRISPR score (dependency)."
-      ),
-      downloadButton("dl_dep_png", "Download PNG", class = "btn-sm mb-2"),
-      withSpinner(plotOutput("dep_plot", height = "auto"), color = "#c9a86a")
+        "switches between Cohen's d, group − others (specificity) and the mean CRISPR score (dependency).",
+        "Genes marked not tested are absent from the precomputed table for this group.",
+        paste0("Panel ", paste(PANEL_INFO[1:4], collapse = "; "), ".")
+      )
     ),
 
     nav_panel(
       "Pathway Dependency",
-      selectInput("path_pathway", "Pathway", choices = PATHWAY_CHOICES, selected = PATHWAYS[1]),
-      tags$p(
-        class = "small text-muted",
+      tags$div(class = "controls", selectInput("path_pathway", "Pathway", choices = PATHWAY_CHOICES, selected = PATHWAYS[1])),
+      spin(plotOutput("path_plot", height = "auto")),
+      method_note(
         "Baseline dependency per group: for each cell line the mean CRISPR score of this pathway's",
         "experimentally annotated panel genes, split into death-promoting and death-suppressing genes.",
         "Each group is compared against all others (Cohen's d, group − others; negative = group more dependent).",
+        "Rank 1 is the most dependent group; bars show the 95% interval.",
         sprintf("Ranks come from %d bootstrap resamples of the cell lines within each group (95%% percentile interval).", PATHWAY_BOOT_B),
         sprintf("Pathways with fewer than %d screened panel genes are marked low power.", PATHWAY_LOW_N)
       ),
-      withSpinner(plotOutput("path_plot", height = "auto"), color = "#c9a86a"),
-      downloadButton("dl_path_csv", "Download CSV (all pathways)", class = "btn-sm my-2"),
-      withSpinner(DTOutput("path_table"), color = "#c9a86a"),
-      tags$hr(),
-      tags$h5("Per-gene breakdown for the selected group"),
+      tags$div(class = "actions", downloadButton("dl_path_csv", "Download CSV (all pathways)", class = "btn-sm")),
+      spin(DTOutput("path_table")),
+      tags$h5(class = "mt-4", "Per-gene breakdown for the selected group"),
       radioButtons("path_effect", "Direction", choices = PATHWAY_EFFECTS, selected = PATHWAY_EFFECTS[1], inline = TRUE),
-      tags$p(
-        class = "small text-muted",
+      spin(DTOutput("path_gene_table")),
+      method_note(
         "One row per screened gene of the selected pathway and direction. The pathway score is the mean CRISPR score of the",
         "pathway's genes per cell line; \"Pathway d without this gene\" recomputes the same Cohen's d (group − others) after",
-        "dropping that gene. Sorted by the size of that change, largest first."
-      ),
-      uiOutput("path_loo_flag"),
-      withSpinner(DTOutput("path_gene_table"), color = "#c9a86a")
+        "dropping that gene. Sorted by the size of that change, largest first.",
+        uiOutput("path_loo_flag", inline = TRUE)
+      )
     ),
 
     nav_panel(
       "Distribution",
+      spin(plotOutput("dist_plot", height = "480px")),
       conditionalPanel(
         condition = "input.gene && input.gene !== ''",
-        downloadButton("dl_png", "Download PNG", class = "btn-sm mb-2"),
-        downloadButton("dl_csv", "Download cell line CSV", class = "btn-sm mb-2")
+        tags$div(
+          class = "actions",
+          downloadButton("dl_png", "Download PNG", class = "btn-sm"),
+          downloadButton("dl_csv", "Download cell line CSV", class = "btn-sm")
+        )
       ),
-      withSpinner(plotOutput("dist_plot", height = "520px"), color = "#c9a86a"),
       layout_columns(
         col_widths = c(6, 6),
+        class = "mt-2",
         tags$div(
           tags$h6("Summary statistics"),
-          withSpinner(tableOutput("stats_table"), color = "#c9a86a"),
+          spin(tableOutput("stats_table")),
           uiOutput("stats_text")
         ),
-        withSpinner(uiOutput("gene_summary"), color = "#c9a86a")
+        spin(uiOutput("gene_summary"))
+      ),
+      method_note(
+        paste0("A line counts as altered if it has a mutation call, or a log2 copy number <= ", CN_LOSS_CUT, "."),
+        "Scores below −0.5 are essential, above 0 a growth benefit.",
+        paste0(P_ALT_LABEL, "; Cohen's d is altered − WT, so a positive d means WT lines are more dependent."),
+        "The strongest-dependency list covers groups with at least 3 cell lines."
       )
     ),
 
     nav_panel(
       "Gene Rankings",
-      tags$p(
-        class = "small text-muted",
-        "Every screened gene in the selected cancer type, ranked by the sidebar's",
-        "\"Rank genes by\" setting (most dependent first). Click a row to make it the selected gene."
-      ),
-      tags$style(HTML(
-        ".rank-filters { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr)); gap: 0.25rem 1.5rem; align-items: start; margin-bottom: 0.5rem; }",
-        ".rank-filters .shiny-input-container { width: auto; max-width: 100%; margin: 0; }",
-        ".rank-filters .checkbox { margin: 0; }",
-        ".rank-filters .checkbox label { display: flex; align-items: flex-start; gap: 0.5rem; margin: 0; }",
-        ".rank-filters .checkbox input { flex: none; margin-top: 0.3em; }",
-        ".rank-filters .checkbox span { min-width: 0; overflow-wrap: anywhere; }"
-      )),
       tags$div(
-        class = "rank-filters",
-        checkboxInput("rank_panel_only", "Cell-death panel genes only", value = FALSE),
-        checkboxInput("rank_dep_only", sprintf("Only genes the group depends on (mean below %s)", ESSENTIAL_CUT), value = TRUE),
-        checkboxInput("rank_excl_ce", "Exclude common-essential genes", value = TRUE),
-        conditionalPanel(
-          condition = sprintf("input.cancer !== '%s'", ALL_CANCER),
-          checkboxInput("rank_neg_d", "Only genes more dependent in this group (Cohen's d below 0)", value = TRUE)
+        class = "controls",
+        tags$div(
+          class = "rank-filters",
+          checkboxInput("rank_panel_only", "Cell-death panel genes only", value = FALSE),
+          checkboxInput("rank_dep_only", sprintf("Only genes the group depends on (mean below %s)", ESSENTIAL_CUT), value = TRUE),
+          checkboxInput("rank_excl_ce", "Exclude common-essential genes", value = TRUE),
+          conditionalPanel(
+            condition = sprintf("input.cancer !== '%s'", ALL_CANCER),
+            checkboxInput("rank_neg_d", "Only genes more dependent in this group (Cohen's d below 0)", value = TRUE)
+          ),
+          conditionalPanel(
+            condition = sprintf("input.cancer !== '%s'", ALL_CANCER),
+            checkboxInput("rank_q_only", sprintf("Only genes with q below %s", Q_FILTER_CUT), value = FALSE)
+          )
         ),
-        conditionalPanel(
-          condition = sprintf("input.cancer !== '%s'", ALL_CANCER),
-          checkboxInput("rank_q_only", sprintf("Only genes with q below %s", Q_FILTER_CUT), value = FALSE)
-        )
+        sliderInput("rank_label_n", "Label the top genes", min = 0, max = 50, value = 15, step = 5, ticks = FALSE)
       ),
-      tags$p(class = "small text-muted", textOutput("rank_removed")),
-      sliderInput("rank_label_n", "Label the top genes", min = 0, max = 50, value = 15, step = 5),
-      withSpinner(plotOutput("rank_plot", height = "420px"), color = "#c9a86a"),
-      downloadButton("dl_rank_csv", "Download CSV", class = "btn-sm my-2"),
-      downloadButton("dl_group_mean", "Group mean CRISPR scores (all groups)", class = "btn-sm my-2"),
-      downloadButton("dl_group_diff", "Group minus other groups (all groups)", class = "btn-sm my-2"),
-      withSpinner(DTOutput("rank_table"), color = "#c9a86a")
+      spin(plotOutput("rank_plot", height = "420px")),
+      tags$div(class = "actions", downloadButton("dl_rank_csv", "Download CSV", class = "btn-sm")),
+      spin(DTOutput("rank_table")),
+      method_note(
+        "Every screened gene in the selected group, most dependent first. Click a table row to make it the selected gene.",
+        paste0("q: ", Q_TEST_LABEL, "."),
+        textOutput("rank_removed", inline = TRUE)
+      ),
+      tags$div(
+        tags$h6("Group-mean downloads"),
+        tags$div(
+          class = "actions",
+          downloadButton("dl_group_mean", "Group mean CRISPR scores (all groups)", class = "btn-sm"),
+          downloadButton("dl_group_diff", "Group minus other groups (all groups)", class = "btn-sm")
+        ),
+        if (!is.null(DATA$common_essentials)) {
+          tags$div(
+            class = "mt-2",
+            checkboxInput("excl_ce", "Exclude common-essential genes from these two files", value = FALSE)
+          )
+        }
+      )
     ),
 
     nav_panel(
@@ -630,6 +708,7 @@ ui <- page_sidebar(
       layout_columns(
         col_widths = c(3, 9),
         tags$div(
+          class = "side-controls",
           radioButtons("go_onto", "Ontology", choices = GO_ONTOLOGIES, selected = "BP"),
           radioButtons(
             "go_method", "Enrichment test",
@@ -652,7 +731,7 @@ ui <- page_sidebar(
             choices = c("Adjusted p-value" = "p", "Effect (fold enrichment or |NES|)" = "effect",
                         "Number of genes" = "hits")
           ),
-          sliderInput("go_max", "Maximum highlighted terms", min = 10, max = 500, value = 100, step = 10),
+          sliderInput("go_max", "Maximum highlighted terms", min = 10, max = 500, value = 100, step = 10, ticks = FALSE),
           conditionalPanel(
             condition = "input.go_onto === 'BP'",
             checkboxInput("go_death", "Only cell-death subtree (GO:0008219)", value = TRUE)
@@ -660,7 +739,7 @@ ui <- page_sidebar(
           checkboxInput("go_gene", "Mark terms annotated to the selected gene", value = FALSE),
           textInput("go_search", "Find a term (name or GO ID)", placeholder = "e.g. apoptotic or GO:0006915"),
           checkboxInput("go_paths", "Draw paths to the root", value = FALSE),
-          checkboxInput("go_labels", "Label the top 20 terms", value = TRUE)
+          checkboxInput("go_labels", "Label the top 20 terms where they fit", value = TRUE)
         ),
         tags$div(
           uiOutput("go_summary"),
@@ -668,20 +747,26 @@ ui <- page_sidebar(
             id = "go_view",
             nav_panel(
               "Hierarchy",
-              withSpinner(plotly::plotlyOutput("go_graph", height = "720px"), color = "#c9a86a"),
+              spin(plotly::plotlyOutput("go_graph", height = "720px")),
               tags$p(
-                class = "small text-muted mt-1",
+                class = "small text-muted mt-2 mb-1",
+                "Scroll to zoom, drag to pan, click a point for details."
+              ),
+              method_note(
+                textOutput("go_test", inline = TRUE),
                 "The whole ontology (is_a and part_of, plus regulates edges inside the cell-death subtree) laid out",
-                "radially: the root is in the centre and each ring is one level deeper. Gray points are all GO terms;",
-                "the cell-death subtree, including its \"regulation of ...\" terms, is tinted orange and kept in one wedge. Coloured points are the enriched terms for the current settings, sized by",
-                "gene count, with an orange ring if they sit under cell death. Scroll to zoom, drag to pan,",
-                "click a point for details. Paths to the root are off by default; tick the box on the left to draw them."
+                "radially: the root is in the centre and each ring is one level deeper. Grey points are all GO terms.",
+                "The cell-death subtree, including its \"regulation of ...\" terms, is tinted amber and kept in one wedge.",
+                "Coloured points are the enriched terms for the current settings, sized by gene count, with an amber ring if they sit under cell death.",
+                "With GSEA they run from blue (toward dependent genes) to amber (toward non-dependent genes).",
+                "Labels that would overlap at the default zoom are left out; hover a point to read its name.",
+                "Paths to the root are off by default; tick the box on the left to draw them."
               )
             ),
             nav_panel(
               "Enrichment table",
-              downloadButton("dl_go_csv", "Download CSV", class = "btn-sm my-2"),
-              withSpinner(DTOutput("go_table"), color = "#c9a86a")
+              tags$div(class = "actions my-3", downloadButton("dl_go_csv", "Download CSV", class = "btn-sm")),
+              spin(DTOutput("go_table"))
             )
           ),
           uiOutput("go_term_detail")
@@ -814,36 +899,36 @@ server <- function(input, output, session) {
       df$group <- factor(df$group, levels = c("WT", "Altered"))
       cmp <- compare_groups(df)
       subtitle <- if (is.null(cmp)) {
-        "Not enough WT or altered lines for a statistical comparison."
+        NULL
       } else {
-        sprintf(
-          "%s = %s    Cohen's d (altered − WT; positive = WT more dependent) = %.2f\nWT n = %d, altered n = %d",
-          P_ALT_LABEL, format_p(cmp$p), cmp$d, cmp$n_wt, cmp$n_alt
-        )
+        sprintf("p = %s, Cohen's d = %.2f", format_p(cmp$p), cmp$d)
       }
 
       p <- ggplot(df, aes(x = group, y = dependency)) +
-        geom_violin(fill = "#3a3f47", colour = NA, trim = TRUE) +
+        geom_violin(fill = COL_VIOLIN, colour = NA, trim = TRUE, width = 0.7) +
         geom_jitter(aes(colour = band, shape = group), width = 0.15, size = 2, alpha = 0.85) +
-        labs(x = NULL, shape = "Group")
+        scale_shape_discrete(guide = "none") +
+        labs(x = NULL)
     } else {
       df$cancer_label <- cohort_label()
       subtitle <- NULL
       p <- ggplot(df, aes(x = cancer_label, y = dependency)) +
-        geom_violin(fill = "#3a3f47", colour = NA, trim = TRUE) +
+        geom_violin(fill = COL_VIOLIN, colour = NA, trim = TRUE, width = 0.7) +
         geom_jitter(aes(colour = band), width = 0.15, size = 1.9, alpha = 0.85) +
         labs(x = NULL)
     }
 
     p +
-      geom_hline(yintercept = c(ESSENTIAL_CUT, 0), linetype = "dashed", colour = "#5b6470") +
-      scale_colour_manual(values = band_colours, name = "Gene effect") +
+      geom_hline(yintercept = 0, colour = COL_NEUTRAL) +
+      cutoff_line("y") +
+      scale_colour_manual(values = band_colours, name = NULL) +
       labs(
         title = paste(gene, "CRISPR gene effect in", cohort_label()),
         subtitle = wrap_text(subtitle),
         y = "Gene effect score"
       ) +
-      theme_academic()
+      theme_academic() +
+      theme(legend.position = "bottom")
   })
 
   output$dist_plot <- renderPlot({
@@ -904,13 +989,12 @@ server <- function(input, output, session) {
       return(tags$p(class = "mt-3", "Not enough WT or altered lines for a statistical comparison."))
     }
 
-    tags$div(
-      class = "mt-3",
-      tags$p(
-        tags$strong(paste0(P_ALT_LABEL, " = ")), format_p(cmp$p), tags$br(),
-        tags$strong("Cohen's d (altered − WT; positive = WT more dependent) = "), sprintf("%.2f", cmp$d), tags$br(),
-        tags$strong("Lines: "), sprintf("WT n = %d, altered n = %d", cmp$n_wt, cmp$n_alt)
-      )
+    tags$dl(
+      class = "facts mt-3",
+      tags$dt("Wilcoxon p"), tags$dd(format_p(cmp$p)),
+      tags$dt("Cohen's d (altered − WT)"), tags$dd(sprintf("%.2f", cmp$d)),
+      tags$dt("WT lines"), tags$dd(cmp$n_wt),
+      tags$dt("Altered lines"), tags$dd(cmp$n_alt)
     )
   })
 
@@ -934,22 +1018,22 @@ server <- function(input, output, session) {
       slice_head(n = 5)
 
     tags$div(
-      class = "p-3",
-      style = "background: #1d2026; border-radius: 6px;",
+      class = "panel",
       tags$h5(paste(input$gene, "across all cell lines")),
-      tags$ul(
-        tags$li(tags$strong("Cell lines with data: "), n),
-        tags$li(tags$strong("Essential (score < −0.5): "), sprintf("%.1f%%", pct_essential)),
-        tags$li(tags$strong("Growth benefit (score > 0): "), sprintf("%.1f%%", pct_growth))
+      tags$dl(
+        class = "facts",
+        tags$dt("Cell lines with data"), tags$dd(format(n, big.mark = ",")),
+        tags$dt("Essential (score < −0.5)"), tags$dd(sprintf("%.1f%%", pct_essential)),
+        tags$dt("Growth benefit (score > 0)"), tags$dd(sprintf("%.1f%%", pct_growth))
       ),
       tags$h6("Strongest median dependency by cancer type (top 5)"),
-      tags$p(class = "small text-muted", "Groups with at least 3 cell lines."),
-      tags$ol(
+      tags$dl(
+        class = "facts",
         lapply(seq_len(nrow(top)), function(i) {
-          tags$li(sprintf(
-            "%s: median %.2f (n = %d)",
-            group_label(top$group[i], grouping), top$median[i], top$n[i]
-          ))
+          tagList(
+            tags$dt(sprintf("%s (n = %d)", group_label(top$group[i], grouping), top$n[i])),
+            tags$dd(sprintf("%.2f", top$median[i]))
+          )
         })
       )
     )
@@ -1034,27 +1118,26 @@ server <- function(input, output, session) {
     sel <- df[df$gene_name %in% input$gene, ]
     y_lab <- if (metric == "dependency") "Mean CRISPR gene effect" else paste("Cohen's d, group −", OTHER_TEXT[[gcol()]], "(negative = group more dependent)")
     p <- ggplot(df, aes(x = rank, y = score)) +
-      geom_hline(yintercept = if (metric == "dependency") c(ESSENTIAL_CUT, 0) else 0,
-                 linetype = "dashed", colour = "#5b6470") +
-      geom_point(colour = COL_NEUTRAL, size = 0.6, alpha = 0.6) +
-      geom_point(data = top, colour = COL_ESSENTIAL, size = 1.8)
+      geom_hline(yintercept = 0, colour = COL_NEUTRAL) +
+      (if (metric == "dependency") cutoff_line("y")) +
+      geom_point(colour = COL_NEUTRAL, size = 0.8, alpha = 0.7) +
+      geom_point(data = top, colour = COL_SKY, size = 2.2)
     if (nrow(top) > 0) {
       p <- p + geom_text(data = top, aes(label = gene_name), colour = COL_FG, size = 3.2,
-                         hjust = -0.15, check_overlap = TRUE)
+                         hjust = -0.15, vjust = 1.1, check_overlap = TRUE)
     }
     if (nrow(sel) > 0) {
       p <- p +
-        geom_point(data = sel, colour = COL_GOLD, size = 3.5) +
+        geom_point(data = sel, colour = COL_ACCENT, size = 3.5) +
         geom_label(data = sel, aes(label = sprintf("%s (#%d)", gene_name, rank)),
-                   fill = COL_BG, colour = COL_GOLD, size = 3.5, vjust = -0.6)
+                   fill = COL_BG, colour = COL_ACCENT, size = 3.5, vjust = -0.6)
     }
     p +
       scale_x_continuous(labels = scales::label_comma()) +
       labs(
         title = paste("Gene ranking:", cohort_label()),
-        subtitle = sprintf("%s genes ranked by %s (most dependent on the left)",
-                           format(nrow(df), big.mark = ","), tolower(names(RANK_CHOICES)[RANK_CHOICES == metric])),
-        caption = if (input$cancer != ALL_CANCER) paste(strwrap(paste("q in the table:", Q_TEST_LABEL), 90), collapse = "\n"),
+        subtitle = sprintf("%s genes, ranked by %s",
+                           format(nrow(df), big.mark = ","), sub("^(.)", "\\L\\1", names(RANK_CHOICES)[RANK_CHOICES == metric], perl = TRUE)),
         x = "Rank", y = y_lab
       ) +
       theme_academic()
@@ -1197,29 +1280,29 @@ server <- function(input, output, session) {
 
     if (by_dependency) {
       subtitle <- if (all_types) {
-        "Mean CRISPR score across all cell lines. Below -0.5: dependency. No group test with All Cancer Types. Genes sorted by mean score, most dependent at the top."
+        NULL
       } else {
-        sprintf("Filled: mean CRISPR score in this group. Hollow diamond: mean in all %s.\nOutlined points: q < 0.05. Genes sorted by q, smallest at the top.", OTHER_TEXT[[gcol()]])
+        sprintf("Hollow diamond: mean in all %s. Outlined: q < 0.05.", OTHER_TEXT[[gcol()]])
       }
       x_lab <- if (all_types) {
         sprintf("Mean CRISPR gene effect, all cell lines (n=%s)", format(max(df$n_lineage), big.mark = ","))
       } else {
-        sprintf("Mean CRISPR gene effect, %s (n=%d)", tolower(cohort_label()), max(df$n_lineage))
+        sprintf("Mean CRISPR gene effect, %s (n=%d)", cohort_label(), max(df$n_lineage))
       }
       x_scale <- scale_x_continuous(breaks = seq(-4, 2, by = 0.5))
     } else {
-      subtitle <- "Negative d: group more dependent than the others.\nOutlined points: q < 0.05. Genes sorted by q, smallest at the top."
+      subtitle <- "Outlined: q < 0.05."
       x_lab <- sprintf(
         "Cohen's d, %s (n=%d) − all %s (n=%s); negative = group more dependent",
-        tolower(cohort_label()), max(df$n_lineage), OTHER_TEXT[[gcol()]], format(max(df$n_other), big.mark = ",")
+        cohort_label(), max(df$n_lineage), OTHER_TEXT[[gcol()]], format(max(df$n_other), big.mark = ",")
       )
       x_scale <- scale_x_continuous(breaks = seq(-2, 3, by = 0.5))
     }
 
     p <- ggplot(df, aes(x = value, y = gene_name)) +
-      geom_vline(xintercept = 0, colour = "#5b6470")
+      geom_vline(xintercept = 0, colour = COL_NEUTRAL)
     if (by_dependency) {
-      p <- p + geom_vline(xintercept = ESSENTIAL_CUT, colour = "#5b6470", linetype = "dashed")
+      p <- p + cutoff_line("x")
       if (!all_types) {
         p <- p + geom_point(aes(x = mean_other), shape = 5, colour = COL_NEUTRAL, size = 2.4)
       }
@@ -1235,18 +1318,18 @@ server <- function(input, output, session) {
       labs(
         title = paste("Dependency by gene:", cohort_label()),
         subtitle = wrap_text(subtitle),
-        caption = if (!all_types) paste(strwrap(paste0("q: ", Q_TEST_LABEL, ". Not tested: gene absent from the precomputed table for this group."), 90), collapse = "\n"),
         x = x_lab,
         y = NULL
       ) +
       theme_academic() +
       theme(
-        panel.grid.major.x = element_line(colour = "#2a2e36"),
+        panel.grid.major.x = element_line(colour = COL_GRID),
         panel.grid.major.y = element_blank(),
         axis.text.y = element_text(
-          colour = unname(EFFECT_COLOURS[as.character(df$role)]),
+          colour = ifelse(df$sig, COL_FG, COL_FG2),
           face = ifelse(df$sig, "bold", "plain")
         ),
+        plot.subtitle = element_text(margin = margin(b = if (by_dependency) 24 else 8)),
         legend.position = "bottom"
       )
   })
@@ -1302,17 +1385,15 @@ server <- function(input, output, session) {
       geom_segment(aes(x = rank_lo, xend = rank_hi, yend = label, colour = is_sel), linewidth = 1) +
       geom_point(aes(colour = is_sel), size = 2.8) +
       facet_wrap(~ facet, nrow = 1) +
-      scale_colour_manual(values = c(`TRUE` = COL_GOLD, `FALSE` = COL_NEUTRAL), guide = "none") +
+      scale_colour_manual(values = c(`TRUE` = COL_ACCENT, `FALSE` = COL_NEUTRAL), guide = "none") +
       scale_x_continuous(breaks = scales::breaks_pretty(4)) +
       labs(
         title = paste0("Baseline dependency by pathway: ", input$path_pathway, if (low) " [low power]", " (", pretty_label(grouping), ")"),
-        subtitle = wrap_text(sprintf("Rank 1 = most dependent group (most negative Cohen's d, group − others). Bars: 95%% bootstrap interval over %d resamples.", PATHWAY_BOOT_B)),
-        caption = if (low) wrap_text(sprintf("Low power: this pathway has %d screened panel genes (fewer than %d), so its ranks are exploratory.", PATHWAY_SCREENED[[input$path_pathway]], PATHWAY_LOW_N)),
-        x = "Rank among groups", y = NULL
+        x = "Rank among groups (1 = most dependent)", y = NULL
       ) +
       theme_academic() +
-      theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line(colour = "#2a2e36"),
-            strip.text = element_text(colour = COL_FG, face = "bold"))
+      theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line(colour = COL_GRID),
+            strip.text = element_text(colour = COL_FG, size = 12))
   })
 
   output$path_plot <- renderPlot(path_plot(), bg = COL_BG, height = function() {
@@ -1368,16 +1449,16 @@ server <- function(input, output, session) {
     res <- path_loo_result()
     n <- nrow(res$genes)
     if (n < 2) {
-      return(tags$p(class = "text-muted", "Leave-one-out needs at least two screened genes."))
+      return(tags$span("Leave-one-out needs at least two screened genes."))
     }
     hit <- loo_flag(res$d_all, res$genes$d_without, res$genes$gene_name)
     if (length(hit) > 0) {
-      tags$p(class = "text-warning", sprintf(
-        "Warning: removing %s moves the pathway d by more than 50%% of its absolute value or flips its sign (pathway d with all %d genes = %.2f).",
+      tags$span(sprintf(
+        "Removing %s moves the pathway d by more than 50%% of its absolute value or flips its sign (pathway d with all %d genes = %.2f).",
         paste(hit, collapse = ", "), n, res$d_all
       ))
     } else {
-      tags$p(class = "text-muted", sprintf(
+      tags$span(sprintf(
         "No single gene drives the result: removing any one of the %d genes keeps the pathway d (%.2f) within 50%% of its absolute value and never flips its sign.",
         n, res$d_all
       ))
@@ -1518,14 +1599,14 @@ server <- function(input, output, session) {
       type = "scattergl", mode = "lines",
       x = I(as.vector(rbind(terms$x[ix[e$parent]], terms$x[ix[e$child]], NA))),
       y = I(as.vector(rbind(terms$y[ix[e$parent]], terms$y[ix[e$child]], NA))),
-      line = list(color = "rgba(201,168,106,0.35)", width = 1),
+      line = list(color = "rgba(0,91,158,0.25)", width = 1),
       hoverinfo = "skip", name = "Path to root", showlegend = FALSE
     )
 
     # 2. enriched terms
     hl_tr <- if (nrow(hl) == 0) blank() else {
       if (method == "ora") {
-        colorscale <- list(list(0, "#2b5d8f"), list(0.5, "#4da3e0"), list(1, "#e6f3ff"))
+        colorscale <- list(list(0, "#a9d5ec"), list(0.4, COL_SKY), list(1, COL_ACCENT))
         cmin <- min(hl$score)
         cmax <- max(hl$score, cmin + 1e-6)
         cb_title <- "-log10 adj. p"
@@ -1563,7 +1644,7 @@ server <- function(input, output, session) {
       x = I(terms$x[ix[gt]]), y = I(terms$y[ix[gt]]),
       customdata = I(gt), text = I(paste0(terms$term[ix[gt]], "<br>", gt, "<br>annotated to ", input$gene)),
       hoverinfo = "text",
-      marker = list(symbol = "circle-open", size = 10, color = COL_GOLD, line = list(width = 1.5)),
+      marker = list(symbol = "circle-open", size = 10, color = COL_ACCENT, line = list(width = 1.5)),
       name = paste(input$gene, "terms"), showlegend = FALSE
     )
 
@@ -1573,17 +1654,25 @@ server <- function(input, output, session) {
       type = "scattergl", mode = "markers",
       x = I(terms$x[ix[st]]), y = I(terms$y[ix[st]]),
       customdata = I(st), text = I(paste0(terms$term[ix[st]], "<br>", st)), hoverinfo = "text",
-      marker = list(symbol = "diamond-open", size = 14, color = "#ffffff", line = list(width = 2)),
+      marker = list(symbol = "diamond-open", size = 14, color = COL_FG, line = list(width = 2)),
       name = "Search matches", showlegend = FALSE
     )
 
     # 5. labels: top 20 enriched terms, plus search matches when there are few
-    lab_ids <- unique(c(if (isTRUE(input$go_labels)) head(hl$ID, 20), if (length(st) <= 10) st))
+    # The selected term and search matches come first, so they keep their label.
+    lab_ids <- unique(c(if (length(st) <= 10) st, if (isTRUE(input$go_labels)) head(hl$ID, 20)))
+    lab_text <- terms$term[ix[lab_ids]]
+    lab_text <- ifelse(nchar(lab_text) > 44, paste0(substr(lab_text, 1, 42), "…"), lab_text)
+    lab_pos <- place_labels(terms$x[ix[lab_ids]], terms$y[ix[lab_ids]], lab_text, per_px = diff(range(terms$y)) / 630)
+    # Text beside a point needs a gap to clear the marker.
+    gap <- strrep("\u00a0", 4)
+    lab_text <- paste0(ifelse(lab_pos %in% "middle right", gap, ""), lab_text, ifelse(lab_pos %in% "middle left", gap, ""))
+    lab_ids <- lab_ids[!is.na(lab_pos)]
     label_tr <- if (length(lab_ids) == 0) blank(type = "scattergl", mode = "text") else list(
       type = "scattergl", mode = "text",
       x = I(terms$x[ix[lab_ids]]), y = I(terms$y[ix[lab_ids]]),
-      text = I(terms$term[ix[lab_ids]]), textposition = "top center",
-      textfont = list(color = COL_FG, size = 11),
+      text = I(lab_text[!is.na(lab_pos)]), textposition = I(lab_pos[!is.na(lab_pos)]),
+      textfont = list(color = COL_FG, size = 12),
       hoverinfo = "skip", showlegend = FALSE
     )
 
@@ -1603,15 +1692,15 @@ server <- function(input, output, session) {
            marker = list(size = 4, color = colour), showlegend = FALSE)
     }
     base <- list(
-      base_trace(terms[!terms$in_cell_death, ], "#3a3f47"),
-      base_trace(terms[terms$in_cell_death, ], "#7a5424")
+      base_trace(terms[!terms$in_cell_death, ], "#d3d3d8"),
+      base_trace(terms[terms$in_cell_death, ], "#e6bd84")
     )
     p <- plotly::plot_ly(source = "go") %>%
       plotly::layout(
         paper_bgcolor = COL_BG, plot_bgcolor = COL_BG,
         xaxis = axis, yaxis = c(axis, list(scaleanchor = "x")),
         margin = list(l = 0, r = 0, t = 10, b = 0),
-        hoverlabel = list(bgcolor = "#1d2026", font = list(color = COL_FG)),
+        hoverlabel = list(bgcolor = COL_BG, bordercolor = COL_GRID, font = list(color = COL_FG)),
         dragmode = "pan"
       ) %>%
       plotly::config(scrollZoom = TRUE, displaylogo = FALSE) %>%
@@ -1631,10 +1720,9 @@ server <- function(input, output, session) {
     plotly::plotlyProxyInvoke(proxy, "addTraces", traces)
   })
 
-  output$go_summary <- renderUI({
-    res <- go_results()
-    hl <- go_highlight()
-    metric <- input$rank_by
+  # The test behind the current GO results, shown in the method note.
+  output$go_test <- renderText({
+    metric <- req(input$rank_by)
     test <- if (input$go_method == "ora") {
       hits <- if (metric == "specificity") {
         "genes with Cohen's d (group − others) <= -0.5 and q < 0.05"
@@ -1647,6 +1735,12 @@ server <- function(input, output, session) {
       paste("GSEA (fgsea) of all genes ranked by",
             if (metric == "specificity") "Cohen's d (group − others; negative = group more dependent)." else "mean CRISPR score.")
     }
+    paste(test, "p-values are BH-adjusted.")
+  })
+
+  output$go_summary <- renderUI({
+    res <- go_results()
+    hl <- go_highlight()
     n_conn <- length(setdiff(unique(c(go_path_edges()$parent, go_path_edges()$child)), hl$ID))
     tags$div(
       class = "mb-2",
@@ -1656,16 +1750,13 @@ server <- function(input, output, session) {
         tags$span(tags$strong(nrow(hl)), " highlighted"),
         if (isTRUE(input$go_paths)) tags$span(tags$strong(n_conn), " ancestor terms on the paths"),
         if (length(go_search_terms()) > 0) tags$span(tags$strong(length(go_search_terms())), " search matches")
-      ),
-      tags$p(class = "small text-muted mb-0",
-             sprintf("%s, %s. %s BH-adjusted p < %s.", cohort_label(),
-                     names(GO_ONTOLOGIES)[GO_ONTOLOGIES == input$go_onto], test, input$go_p))
+      )
     )
   })
 
   output$go_term_detail <- renderUI({
     id <- go_selected()
-    if (is.null(id)) return(tags$p(class = "small text-muted", "Click a term to see its details."))
+    if (is.null(id)) return(NULL)
     terms <- go_onto_terms()
     t <- terms[terms$ID == id, ]
     if (nrow(t) == 0) return(NULL)
@@ -1691,8 +1782,7 @@ server <- function(input, output, session) {
       tags$li(sprintf("%s %s annotated to this term (or a child term).", gene, if (n > 0) "is" else "is not"))
     }
     tags$div(
-      class = "p-3 mt-2",
-      style = "background: #1d2026; border-radius: 6px;",
+      class = "panel mt-3",
       tags$h5(t$term),
       tags$p(tags$a(href = paste0("https://www.ebi.ac.uk/QuickGO/term/", id), target = "_blank", id)),
       tags$ul(
@@ -1759,6 +1849,12 @@ server <- function(input, output, session) {
     },
     content = function(file) write.csv(go_table_df(), file, row.names = FALSE)
   )
+
+  # These sit inside closed method notes, which Shiny would treat as hidden and
+  # never fill in when a note is opened.
+  for (id in c("path_loo_flag", "rank_removed", "go_test")) {
+    outputOptions(output, id, suspendWhenHidden = FALSE)
+  }
 
   # -- Reset -------------------------------------------------------------------
 
