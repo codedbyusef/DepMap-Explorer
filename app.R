@@ -8,12 +8,8 @@
 # suppressors (BCL2L1, GPX4, MCL1), whose loss makes cells die, from death
 # executioners (CASP3, BAX, MLKL), which drive apoptosis when active.
 #
-# The WT vs altered split is used as a positive control against TP53 and PTEN.
-# The project spec gives Cohen's d = 1.83 (TP53) and 0.63 (PTEN). On the
-# pan-cancer DepMap data with the definition below, the values are d = -1.76
-# (TP53) and -0.40 (PTEN) on 24Q4. The spec values are NOT reproduced; the source of
-# the spec values is unknown. "Altered" means a mutation call is present OR
-# log2 copy number is at or below DepMap's loss threshold (0.731).
+# "Altered" means a mutation call is present OR log2 copy number is at or below
+# DepMap's loss threshold (0.731).
 #
 # Data: preprocess.R converts the DepMap 24Q4 CSV files to Parquet files in data/ once.
 # The app reads them lazily with arrow and never touches the raw files
