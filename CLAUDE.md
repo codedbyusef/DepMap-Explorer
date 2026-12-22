@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 - Install dependencies: `Rscript requirements.R` (CRAN packages, and Bioconductor packages used only by `preprocess.R`: GO.db, org.Hs.eg.db, fgsea, BiocParallel). The app needs no Bioconductor package at runtime.
-- Download the prebuilt data files: `Rscript get_data.R` (fetches from the GitHub Release `data-24Q4-v2` and checks `data/checksums.txt`).
+- Download the prebuilt data files: `Rscript get_data.R` (fetches from the GitHub Release `data-24Q4-v3` and checks `data/checksums.txt`).
 - Deploy to shinyapps.io: run `get_data.R` first so `data/*.parquet` are in the bundle (about 750 MB, under the 1 GB Free/Starter limit). The data are DepMap Public 24Q4.
 - Build the data files: `Rscript preprocess.R <raw_dir>`, where `<raw_dir>` holds `CRISPRGeneEffect.csv`, `OmicsCNGene.csv`, `OmicsSomaticMutations.csv` and `Model.csv` from the 24Q4 release. Run it once before the app (and again after a DepMap update). `Rscript preprocess.R effects` rebuilds the effect tables and all GO files from the existing `crispr.parquet` and `meta.parquet` (no raw CSVs needed). `Rscript preprocess.R go` redoes only the GO files from the existing `lineage_effects.parquet` and `pan_effects.parquet` (about 13 minutes, mostly GSEA). `Rscript preprocess.R panel` rebuilds `cell_death_panel.csv` from `go_terms.parquet` and `org.Hs.eg.db` (seconds; needs GO.db and org.Hs.eg.db). It writes Parquet files to `data/` (gitignored). The app stops at startup with a message if they are missing.
 - Run the app: `Rscript -e 'shiny::runApp(".", port = 4321, launch.browser = FALSE)'`.
@@ -75,4 +75,4 @@ Only the server logic and plot rendering (via `ggsave`) have been checked headle
 
 Default branch is `main`, remote `origin` is `github.com/codedbyusef/DepMap-Explorer` (public). `data/` holds only `README.md` and `checksums.txt` in git. The Parquet files are gitignored and built with `preprocess.R`.
 
-The rebuilt GO parquet files are not in release data-24Q4-v2, so a fresh clone needs a new data release before the cell-death panel and GO views match this branch.
+The app on this branch uses release `data-24Q4-v3`; `main` still uses `data-24Q4-v2` until it is merged. v3 was built with GO.db and org.Hs.eg.db 3.22.0 (GO 2025-07-22), the release the cell death panel uses, and fgsea 1.40.0. Current Bioconductor installs newer GO packages, so install 3.22.0 into a separate library (`R_LIBS`) before running `preprocess.R` in any mode that touches GO, or the panel and the GO results will come from different releases.

@@ -4,7 +4,7 @@ DepMap Explorer does not ship any data files. The app reads preprocessed Parquet
 
 ## Get the data
 
-Option 1, download the prebuilt files (about 750 MB) from the GitHub Release `data-24Q4-v2`:
+Option 1, download the prebuilt files (about 750 MB) from the GitHub Release `data-24Q4-v3`:
 
 ```
 Rscript requirements.R
@@ -54,4 +54,4 @@ The app stops at startup with a message if a file is missing. For shinyapps.io, 
 
 ## Histology files
 
-`Rscript preprocess.R histology <raw_dir>` adds a `histology` column to `meta.parquet` and writes `histology_effects.parquet`, `go_ora_histology.parquet`, `go_gsea_histology.parquet` (same schema as the lineage files, with a `histology` column) and `common_essentials.parquet` (gene_name). Included in the `data-24Q4-v2` release.
+`Rscript preprocess.R histology <raw_dir>` adds a `histology` column to `meta.parquet` and writes `histology_effects.parquet`, `go_ora_histology.parquet`, `go_gsea_histology.parquet` (same schema as the lineage files, with a `histology` column) and `common_essentials.parquet` (gene_name). Included in the `data-24Q4-v3` release.
