@@ -61,10 +61,10 @@
 # Both keep rows with p.adjust < KEEP_P; the app filters further.
 #
 # go_terms holds a radial layout of the whole ontology:
-# radius = depth (longest path from the root; neighbours alternate between three
-# sub-rings at +-0.3 to spread crowded rings), angle from a spanning tree in
+# radius = depth (longest path from the root), angle from a spanning tree in
 # which each term hangs under one parent at depth - 1 and gets an angular
-# wedge proportional to its number of leaves, so subtrees stay together.
+# wedge proportional to its number of leaves, so subtrees stay together and
+# straight tree lines do not cross.
 # =============================================================================
 
 suppressPackageStartupMessages({
@@ -538,6 +538,7 @@ if (!HIST_ONLY) {
     edges <- filter(edges, child %in% names(depth), parent %in% names(depth))
 
     # Spanning tree: one parent at depth - 1 per term (is_a preferred).
+    # go_spanning_tree() in app.R repeats this rule to draw the lines; change both.
     span <- lay %>%
       filter(child %in% names(depth), parent %in% names(depth)) %>%
       filter(depth[parent] == depth[child] - 1L) %>%
@@ -576,21 +577,15 @@ if (!HIST_ONLY) {
     }
     theta <- start + width / 2
 
-    # Middle rings hold ~4000 terms each, so neighbours along a ring alternate
-    # between three sub-rings (depth -0.3, 0, +0.3) to spread them out.
     nodes$theta <- unname(theta[nodes$ID])
-    nodes <- nodes %>%
-      group_by(depth) %>%
-      mutate(radius = depth + 0.3 * ((rank(theta, ties.method = "first") %% 3) - 1) * (depth > 1)) %>%
-      ungroup()
 
     n_genes <- lengths(term_sets[[onto]])
     terms <- nodes %>%
       mutate(
         ontology = onto,
         term = unname(AnnotationDbi::Term(ID)),
-        x = radius * cos(theta),
-        y = radius * sin(theta),
+        x = depth * cos(theta),
+        y = depth * sin(theta),
         n_genes = as.integer(coalesce(unname(n_genes[ID]), 0L)),
         in_cell_death = onto == "BP" & ID %in% death_terms
       ) %>%

@@ -332,6 +332,55 @@ format_p <- function(p) formatC(p, format = "e", digits = 1)
 Q_TEST_LABEL <- "Welch t-test, group vs all others, Benjamini-Hochberg across all screened genes (precomputed)"
 P_ALT_LABEL <- "Wilcoxon rank-sum p (altered vs WT, unadjusted)"
 
+# -- GO tree -------------------------------------------------------------------
+# GO is a graph: most terms have several parents. The hierarchy tab draws it as a
+# radial dendrogram, which needs exactly one parent per term.
+
+# The one parent each term hangs under. This must stay the rule that build_layout()
+# in preprocess.R uses to set the angles (parent one ring up, is_a first, then
+# lowest ID; cell-death terms stay under cell-death parents), or the lines cross.
+go_spanning_tree <- function(terms, edges) {
+  i <- match(edges$child, terms$ID)
+  j <- match(edges$parent, terms$ID)
+  death <- terms$in_cell_death
+  keep <- terms$depth[j] == terms$depth[i] - 1L &
+    (!death[i] | death[j] | edges$child == CELL_DEATH_ROOT)
+  edges[keep, ] %>%
+    arrange(child, relation != "is_a", parent) %>%
+    distinct(child, .keep_all = TRUE)
+}
+
+# Put every term exactly on its ring. Data files up to data-24Q4-v3 shift
+# neighbours by 0.3 of a ring, which makes tree lines cross.
+go_on_rings <- function(terms) {
+  theta <- atan2(terms$y, terms$x)
+  mutate(terms, x = depth * cos(theta), y = depth * sin(theta))
+}
+
+# The tree below `root` as Newick text (every branch has length 1, one ring).
+go_newick <- function(terms, tree, root) {
+  kids <- split(tree$child, tree$parent)
+  label <- setNames(paste0("'", gsub("'", "''", paste(terms$ID, terms$term)), "'"), terms$ID)
+  node <- function(id) {
+    k <- kids[[id]]
+    paste0(if (length(k)) paste0("(", paste0(vapply(k, node, ""), ":1", collapse = ","), ")"), label[[id]])
+  }
+  paste0(node(root), ";")
+}
+
+# The same tree as nested JSON (id, name, n_genes, children), as d3.hierarchy reads it.
+go_tree_json <- function(terms, tree, root) {
+  kids <- split(tree$child, tree$parent)
+  ix <- setNames(seq_len(nrow(terms)), terms$ID)
+  node <- function(id) {
+    i <- ix[[id]]
+    out <- list(id = id, name = terms$term[i], n_genes = terms$n_genes[i])
+    if (length(kids[[id]])) out$children <- lapply(kids[[id]], node)
+    out
+  }
+  as.character(jsonlite::toJSON(node(root), auto_unbox = TRUE))
+}
+
 # Open the preprocessed Parquet files. The big tables (crispr, copy number,
 # mutations) stay on disk and are filtered through arrow per gene; the small
 # ones are read into memory once when the app starts and shared by all sessions.
@@ -365,8 +414,10 @@ open_data <- function(dir = DATA_DIR) {
   common_essentials <- if (file.exists(ce_file)) read_parquet(ce_file)$gene_name else NULL
   # Coordinates rounded to 3 decimals: plenty for the screen, and it roughly
   # halves the graph payload sent to the browser.
-  go_terms <- read_parquet(path("go_terms.parquet")) %>% mutate(x = round(x, 3), y = round(y, 3))
+  go_terms <- read_parquet(path("go_terms.parquet")) %>% go_on_rings() %>% mutate(x = round(x, 3), y = round(y, 3))
+  go_terms <- split(go_terms, go_terms$ontology)
   go_edges <- read_parquet(path("go_edges.parquet"))
+  go_edges <- split(go_edges, go_edges$ontology)
   list(
     crispr = crispr,
     panel_scores = panel_scores(crispr, PANEL),
@@ -381,8 +432,9 @@ open_data <- function(dir = DATA_DIR) {
     group_n = group_n,
     common_essentials = common_essentials,
     # Per-ontology hierarchy, split once so each session reuses it.
-    go_terms = split(go_terms, go_terms$ontology),
-    go_edges = split(go_edges, go_edges$ontology),
+    go_terms = go_terms,
+    go_edges = go_edges,
+    go_tree = Map(go_spanning_tree, go_terms, go_edges[names(go_terms)]),
     genes = sort(unique(effects_by$lineage$gene_name))
   )
 }
@@ -748,15 +800,23 @@ ui <- page_sidebar(
                 class = "small text-muted mt-2 mb-1",
                 "Scroll to zoom, drag to pan, click a point for details."
               ),
+              tags$div(
+                class = "actions my-3",
+                downloadButton("dl_go_newick", "Download tree (Newick)", class = "btn-sm"),
+                downloadButton("dl_go_json", "Download tree (JSON)", class = "btn-sm")
+              ),
               method_note(
                 textOutput("go_test", inline = TRUE),
                 "The whole ontology (is_a and part_of, plus regulates edges inside the cell-death subtree) laid out",
                 "radially: the root is in the centre and each ring is one level deeper. Grey points are all GO terms.",
+                "Many GO terms have several parents. To draw a tree, each term hangs under one of them, on the ring just inside",
+                "(is_a before other relations, then the lowest GO ID). Click a term to see all its parents.",
                 "The cell-death subtree, including its \"regulation of ...\" terms, is tinted amber and kept in one wedge.",
                 "Coloured points are the enriched terms for the current settings, sized by gene count, with an amber ring if they sit under cell death.",
                 "With GSEA they run from blue (toward dependent genes) to amber (toward non-dependent genes).",
                 "Labels that would overlap at the default zoom are left out; hover a point to read its name.",
-                "Paths to the root are off by default; tick the box on the left to draw them."
+                "Paths to the root are off by default; tick the box on the left to draw them.",
+                "The tree downloads hold the cell-death subtree when \"Only cell-death subtree\" is ticked, otherwise the whole ontology."
               )
             ),
             nav_panel(
@@ -1491,6 +1551,7 @@ server <- function(input, output, session) {
   go_valid <- reactive(req(input$cancer) != ALL_CANCER || req(input$rank_by) == "dependency")
   go_onto_terms <- reactive(DATA$go_terms[[req(input$go_onto)]])
   go_onto_edges <- reactive(DATA$go_edges[[req(input$go_onto)]])
+  go_onto_tree <- reactive(DATA$go_tree[[req(input$go_onto)]])
 
   # All significant terms for the lineage, ranking metric, ontology and test,
   # sorted by the chosen term ranking. The plot takes the first go_max rows.
@@ -1548,9 +1609,10 @@ server <- function(input, output, session) {
     head(terms$ID[hit], 200)
   })
 
-  # Edges on the paths from the highlighted terms up to the root.
+  # Tree edges on the paths from the highlighted terms up to the root. Only the
+  # parent each term hangs under: lines to its other parents would cross the plot.
   go_path_edges <- reactive({
-    edges <- go_onto_edges()
+    edges <- go_onto_tree()
     ids <- go_highlight()$ID
     if (!isTRUE(input$go_paths) || length(ids) == 0) return(edges[0, ])
     seen <- ids
@@ -1838,6 +1900,26 @@ server <- function(input, output, session) {
       nav_select("go_view", "Hierarchy")
     }
   })
+
+  go_tree_root <- reactive({
+    if (input$go_onto == "BP" && isTRUE(input$go_death)) CELL_DEATH_ROOT else {
+      terms <- go_onto_terms()
+      terms$ID[terms$depth == 0]
+    }
+  })
+  go_tree_file <- function(ext) {
+    paste0("GO_", input$go_onto, if (go_tree_root() == CELL_DEATH_ROOT) "_cell_death", "_tree.", ext)
+  }
+
+  output$dl_go_newick <- downloadHandler(
+    filename = function() go_tree_file("nwk"),
+    content = function(file) writeLines(go_newick(go_onto_terms(), go_onto_tree(), go_tree_root()), file)
+  )
+
+  output$dl_go_json <- downloadHandler(
+    filename = function() go_tree_file("json"),
+    content = function(file) writeLines(go_tree_json(go_onto_terms(), go_onto_tree(), go_tree_root()), file)
+  )
 
   output$dl_go_csv <- downloadHandler(
     filename = function() {

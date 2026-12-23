@@ -14,7 +14,7 @@ Seven tabs, driven by a cancer type, a gene and a gene ranking ("Rank genes by":
 - Gene Summary: per-gene summary for the selected gene.
 - Gene Rankings: every gene in the selected cancer type ranked by dependency score (mean CRISPR effect) or by specificity (Cohen's d vs other lineages), as a rank plot and a table. Clicking a row selects the gene.
 - Dependency Plot: a panel of cell death genes, showing either Cohen's d (selected lineage against all other lineages) or the mean CRISPR score in the lineage, with BH-adjusted Wilcoxon significance.
-- GO Hierarchy: the whole GO Biological Process or Cellular Component ontology drawn as a zoomable radial graph. Terms enriched for the current settings light up, with their paths to the root. The enrichment is over-representation (Fisher's exact) or GSEA (fgsea), for either ranking. Click a term for details, mark the selected gene's terms, search terms, and download the enrichment table.
+- GO Hierarchy: the whole GO Biological Process or Cellular Component ontology drawn as a zoomable radial graph. Terms enriched for the current settings light up, with their paths to the root. The enrichment is over-representation (Fisher's exact) or GSEA (fgsea), for either ranking. Click a term for details, mark the selected gene's terms, search terms, and download the enrichment table or the tree (Newick or JSON). GO terms can have several parents; the graph draws each term under one of them so that it is a true tree.
 
 A cell line counts as altered if it has a mutation call for the gene, or if its log2 copy number is at or below DepMap's loss threshold (0.731). A positive Cohen's d means WT lines are more dependent than altered lines.
 
