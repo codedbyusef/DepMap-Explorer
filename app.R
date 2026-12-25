@@ -657,6 +657,7 @@ ui <- page_sidebar(
       "Pathway Dependency",
       tags$div(class = "controls", selectInput("path_pathway", "Pathway", choices = PATHWAY_CHOICES, selected = PATHWAYS[1])),
       spin(plotOutput("path_plot", height = "auto")),
+      tags$div(class = "actions", downloadButton("dl_path_png", "Download PNG", class = "btn-sm")),
       method_note(
         "Baseline dependency per group: for each cell line the mean CRISPR score of this pathway's",
         "experimentally annotated panel genes, split into death-promoting and death-suppressing genes.",
@@ -728,7 +729,11 @@ ui <- page_sidebar(
         sliderInput("rank_label_n", "Label the top genes", min = 0, max = 50, value = 15, step = 5, ticks = FALSE)
       ),
       spin(plotOutput("rank_plot", height = "420px")),
-      tags$div(class = "actions", downloadButton("dl_rank_csv", "Download CSV", class = "btn-sm")),
+      tags$div(
+        class = "actions",
+        downloadButton("dl_rank_png", "Download PNG", class = "btn-sm"),
+        downloadButton("dl_rank_csv", "Download CSV", class = "btn-sm")
+      ),
       spin(DTOutput("rank_table")),
       method_note(
         "Every screened gene in the selected group, most dependent first. Click a table row to make it the selected gene.",
@@ -1167,7 +1172,7 @@ server <- function(input, output, session) {
     out
   })
 
-  output$rank_plot <- renderPlot({
+  rank_plot <- reactive({
     df <- ranking_df()
     metric <- input$rank_by
     top <- head(df, input$rank_label_n)
@@ -1197,7 +1202,14 @@ server <- function(input, output, session) {
         x = "Rank", y = y_lab
       ) +
       theme_academic()
-  }, bg = COL_BG)
+  })
+
+  output$rank_plot <- renderPlot(rank_plot(), bg = COL_BG)
+
+  output$dl_rank_png <- downloadHandler(
+    filename = function() paste0(input$cancer, "_gene_ranking_", input$rank_by, ".png"),
+    content = function(file) ggsave(file, plot = rank_plot(), width = 10, height = 5, dpi = 200, bg = COL_BG)
+  )
 
   output$rank_table <- renderDT({
     datatable(
@@ -1452,13 +1464,22 @@ server <- function(input, output, session) {
             strip.text = element_text(colour = COL_FG, size = 12))
   })
 
-  output$path_plot <- renderPlot(path_plot(), bg = COL_BG, height = function() {
+  path_plot_height <- function() {
     n <- tryCatch({
       d <- pathway_ranks()
       length(unique(d$group[d$pathway == input$path_pathway]))
     }, error = function(e) 25)
     path_height(n)
-  })
+  }
+
+  output$path_plot <- renderPlot(path_plot(), bg = COL_BG, height = path_plot_height)
+
+  output$dl_path_png <- downloadHandler(
+    filename = function() paste0("pathway_dependency_", gsub(" ", "_", input$path_pathway), "_", gcol(), ".png"),
+    content = function(file) {
+      ggsave(file, plot = path_plot(), width = 10, height = path_plot_height() / 100, dpi = 200, bg = COL_BG)
+    }
+  )
 
   path_table_df <- reactive({
     df <- pathway_ranks()
